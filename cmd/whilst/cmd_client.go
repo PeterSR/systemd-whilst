@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -153,6 +154,15 @@ func printStatus(w io.Writer, st *engine.Status) {
 		if !r.Since.IsZero() {
 			since = ago(r.Since, now)
 		}
+		if r.On != "" {
+			// Runs per event; it never matches.
+			mark = "~"
+			extra += " [on " + r.On + "]"
+			since = ""
+			if !r.Fired.IsZero() {
+				since = "ran " + ago(r.Fired, now)
+			}
+		}
 		if r.Holding {
 			extra += " [held: " + r.Hold + "]"
 		}
@@ -233,15 +243,24 @@ func explain(w io.Writer, st *engine.Status, target string) error {
 		facts[f.Name] = f
 	}
 	explainRule := func(r engine.RuleStatus, indent string) {
-		state := "does not match"
-		if r.Matched {
-			state = "matches"
+		switch {
+		case r.On != "":
+			fmt.Fprintf(w, "%srule %s runs on each %s event", indent, r.Name, r.On)
+			if !r.Fired.IsZero() {
+				fmt.Fprintf(w, " (last ran %s)", ago(r.Fired, st.Now))
+			}
+		case r.Matched:
+			fmt.Fprintf(w, "%srule %s matches", indent, r.Name)
+		default:
+			fmt.Fprintf(w, "%srule %s does not match", indent, r.Name)
 		}
-		fmt.Fprintf(w, "%srule %s %s", indent, r.Name, state)
-		if !r.Since.IsZero() {
+		if r.On == "" && !r.Since.IsZero() {
 			fmt.Fprintf(w, " (since %s)", ago(r.Since, st.Now))
 		}
 		fmt.Fprintln(w)
+		if len(r.Cause) > 0 {
+			fmt.Fprintf(w, "%s  because %s\n", indent, causeLine(r.Cause))
+		}
 		fmt.Fprintf(w, "%s  while %s\n", indent, r.While)
 		if r.Hold != "" {
 			fmt.Fprintf(w, "%s  hold  %s\n", indent, r.Hold)
@@ -355,7 +374,15 @@ func explain(w io.Writer, st *engine.Status, target string) error {
 		}
 	}
 	if !found {
-		return fmt.Errorf("%q is not a rule, an output or anything an output manages", target)
+		// Output items come first: a fact may share an item's name
+		// (a fact "idle" and the idle lock).
+		for _, f := range st.Facts {
+			if f.Name == target {
+				explainFact(w, st, f)
+				return nil
+			}
+		}
+		return fmt.Errorf("%q is not a rule, a fact, an output or anything an output manages", target)
 	}
 	return nil
 }
@@ -715,4 +742,55 @@ func parseDuration(s string) (time.Duration, error) {
 		return time.Duration(h * float64(time.Hour)), nil
 	}
 	return 0, fmt.Errorf("invalid duration %q", s)
+}
+
+// causeLine joins causes for one line of output.
+func causeLine(cause []plugin.Cause) string {
+	parts := make([]string, len(cause))
+	for i, c := range cause {
+		parts[i] = c.String()
+	}
+	return strings.Join(parts, "; ")
+}
+
+// explainFact shows a fact's value and, for a state machine, its
+// transitions out of the current state.
+func explainFact(w io.Writer, st *engine.Status, f engine.FactStatus) {
+	line := fmt.Sprintf("fact %s = %s", f.Name, fmtValue(f.Value, f.HasValue))
+	if !f.Changed.IsZero() {
+		verb := "changed"
+		if f.Event {
+			verb = "last occurred"
+		}
+		line += ", " + verb + " " + ago(f.Changed, st.Now)
+	}
+	fmt.Fprintln(w, line)
+	if f.Source != "" {
+		fmt.Fprintf(w, "  source %s\n", f.Source)
+	}
+	if f.Error != "" {
+		fmt.Fprintf(w, "  ERROR: %s\n", f.Error)
+	}
+	state, _ := f.Value.(string)
+	for _, tr := range f.Transitions {
+		if len(tr.From) > 0 && !slices.Contains(tr.From, state) || tr.To == state {
+			continue
+		}
+		var conds []string
+		if tr.When != "" {
+			conds = append(conds, "when "+tr.When)
+		}
+		if tr.After != "" {
+			conds = append(conds, "after "+tr.After)
+		}
+		fmt.Fprintf(w, "  -> %s %s\n", tr.To, strings.Join(conds, ", "))
+		if tr.Error != "" {
+			fmt.Fprintf(w, "     cannot evaluate: %s\n", tr.Error)
+		}
+	}
+	for _, r := range st.Rules {
+		if slices.Contains(r.Facts, f.Name) || r.On == f.Name {
+			fmt.Fprintf(w, "  read by rule %s\n", r.Name)
+		}
+	}
 }

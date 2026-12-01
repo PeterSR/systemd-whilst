@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/godbus/dbus/v5"
 
@@ -22,6 +23,7 @@ type Runner = plugin.Runner
 type batch struct {
 	rule, event string
 	actions     []config.Action
+	cause       string // for WHILST_CAUSE
 }
 
 // BusRunner runs actions for real, one at a time, on a single worker.
@@ -41,8 +43,14 @@ func NewBusRunner(ctx context.Context, hub *bus.Hub) *BusRunner {
 // Run queues the actions. If the queue is full (actions are stuck), the batch
 // is dropped with an error rather than stalling the engine.
 func (r *BusRunner) Run(rule, event string, actions []config.Action) {
+	r.RunCause(rule, event, actions, nil)
+}
+
+// RunCause is Run with the causes of the change, which command actions get
+// in WHILST_CAUSE.
+func (r *BusRunner) RunCause(rule, event string, actions []config.Action, cause []plugin.Cause) {
 	select {
-	case r.queue <- batch{rule, event, actions}:
+	case r.queue <- batch{rule, event, actions, causeText(cause)}:
 	default:
 		slog.Error("action queue is full; dropping actions", "rule", rule, "event", event)
 	}
@@ -56,7 +64,7 @@ func (r *BusRunner) work() {
 		case b := <-r.queue:
 			for _, a := range b.actions {
 				log := slog.With("rule", b.rule, "event", b.event, "action", a.Kind())
-				if err := r.run(b.rule, b.event, a); err != nil {
+				if err := r.run(b, a); err != nil {
 					log.Warn("action failed", "error", err)
 				} else {
 					log.Info("action done")
@@ -66,12 +74,22 @@ func (r *BusRunner) work() {
 	}
 }
 
-func (r *BusRunner) run(rule, event string, a config.Action) error {
+// causeText joins causes into one line for WHILST_CAUSE.
+func causeText(cause []plugin.Cause) string {
+	parts := make([]string, len(cause))
+	for i, c := range cause {
+		parts[i] = c.String()
+	}
+	return strings.Join(parts, "; ")
+}
+
+func (r *BusRunner) run(b batch, a config.Action) error {
+	rule, event := b.rule, b.event
 	switch s := a.Spec.(type) {
 	case *Notify:
 		return r.notify(s)
 	case *Command:
-		env := []string{"WHILST_RULE=" + rule, "WHILST_EVENT=" + event}
+		env := []string{"WHILST_RULE=" + rule, "WHILST_EVENT=" + event, "WHILST_CAUSE=" + b.cause}
 		// Output goes to the journal; a command may start background jobs.
 		_, _, code, err := source.RunShell(r.ctx, s.Run, s.Timeout, env, false)
 		if err != nil {
