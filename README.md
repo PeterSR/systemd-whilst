@@ -77,9 +77,10 @@ Every fact is declared in config with exactly one source.
 | `dbus_signal = { member, interface, path, sender, bus, arg }` or `{ match = "..." }` | the signal body, or argument `arg` | the signal arrives |
 | `unit = "name.service"` or `{ name, bus }` | the unit's ActiveState, like `"active"` | it changes, triggers |
 | `command = "shell command"` | trimmed stdout (`output = "stdout"`), exit status as a bool (`"status"`), or parsed JSON (`"json"`) | triggers |
-| `file = "/path"` | trimmed contents | polled, every 5s by default |
+| `file = "/path"` | trimmed contents | the file changes (not under `/sys`, `/proc`, `/dev`), polled every 5s by default |
 | `expr = "CEL"` | the expression over other facts | any input changes |
 | `state = ["a", "b"]` or `state = true` (then `initial` is required) | set only by `set` actions | a rule sets it |
+| `state_machine = ["a", "b"]` with `transitions = [...]` | the current state | a transition is taken (see [State machines](#state-machines)) |
 
 `bus` is `system` (default for D-Bus sources) or `session`/`user` (default for units).
 
@@ -94,6 +95,7 @@ Other fact keys:
 - `transform`: a CEL expression applied to the raw value, which it sees as `value`. For example `transform = "!value"`.
 - `initial`: the value before the first read. For facts that are read (D-Bus properties, units, commands, files) it is only a guess, and rules reading the fact wait for a real reading. For `dbus_signal` and `state` facts, which are never read, it is taken as the real value; a state fact defaults to its first allowed value.
 - Durations in config always need a unit: `"30s"`, `"5m"`, `"1h"`.
+- `event = true` (only on `dbus_signal` facts): every signal counts, even one with the same body as the last. `since('fact')` restarts at each one, and rules with `on` run once per signal. Without it, a signal that repeats its body (a button, a "device added" ping) is seen only the first time.
 - `debounce = "5s"`: a change must hold this long before it counts. Blips shorter than that are ignored. Works on `expr` facts too, which is often the best place for it (`home` rather than `ssid`).
 
 If a read fails, the fact keeps its last good value and `status` shows the error.
@@ -115,7 +117,8 @@ Other files can be included by path, relative to the including file.
 ```toml
 [[rule]]
 name     = "unique-name"        # optional; used in status, logs and state
-while    = "CEL condition"      # required
+while    = "CEL condition"      # required, except with on
+on       = "event-fact"         # optional; run enter actions once per event instead (see Events)
 hold     = "CEL condition"      # optional; once matching, keep matching while this is true
 priority = 10                   # optional; higher first
 linger   = "1m"                 # optional; keep matching this long after the condition ends
@@ -160,6 +163,24 @@ inhibit = ["idle"]
 
 Give rules that have actions a `name` (names starting with `ensure:` are reserved). Rule state is remembered by name; an unnamed rule is named after its content, so editing it (other than `priority` or `linger`) makes it a new rule (its exit actions run, then the new rule's enter actions). When a reload removes a rule that matched, its exit actions run. A rule removed while whilst was not running gets no exit actions, because whilst no longer knows them.
 
+### Events
+
+A rule with `on` reacts to each occurrence of an [event fact](#facts) instead of holding something while a condition is true. It runs its `enter` actions when the event occurs and `while`, if given, holds at that moment. It cannot have outputs, `exit`, `hold` or `linger`.
+
+```toml
+[fact.power_button]
+dbus_signal = { member = "PowerButtonPressed", interface = "org.example.Buttons" }
+event = true
+
+[[rule]]
+name  = "dock-button"
+on    = "power_button"
+while = "docked"
+enter = [{ command = "loginctl lock-session" }]
+```
+
+Events that arrive before whilst next evaluates (usually only those a few milliseconds apart, at most about a second while it waits for related updates) run the actions once. Reading the value of an event fact in an ordinary condition is rarely what you want, since it stays what the last event carried; `whilst check` warns about it.
+
 ### Outputs
 
 | Output | Effect while the rule matches |
@@ -200,7 +221,7 @@ Note on lids: with logind's default `LidSwitchIgnoreInhibited=yes`, a `sleep` lo
 enter = [
   { notify = "Short text" },
   { notify = { summary = "Title", body = "Details", urgency = "low" } },
-  { command = "shell command", timeout = "1m" },   # gets WHILST_RULE and WHILST_EVENT; output goes to the journal
+  { command = "shell command", timeout = "1m" },   # gets WHILST_RULE, WHILST_EVENT and WHILST_CAUSE; output goes to the journal
   { dbus_call = { service = "org.freedesktop.login1", path = "/org/freedesktop/login1",
                   method = "org.freedesktop.login1.Manager.Hibernate", args = [false], signature = "b" } },
   { set = { mode = "away" } },                     # writes state facts
@@ -209,32 +230,84 @@ enter = [
 
 Actions run one at a time, in the order listed, and one rule's exit actions finish before the next rule's enter actions start. A slow command therefore delays the actions after it. The exception is `set`, which is applied immediately, before the rule's other actions run, so that the next evaluation already sees the new state.
 
+`WHILST_CAUSE` says why the actions run, as one line such as `ac: true -> false` or `ssid: "home" -> "phone"; trip: "idle" -> "waiting" (by transition)`: the facts the rule depends on that changed, directly or through `expr` facts and state machines, or something like `since('ac') passed 30m0s`. `whilst why RULE` shows the same as `because ...`.
+
 A `command` may start a background job (`some-app &`): whilst returns when the shell exits and leaves the job running. The job still belongs to the whilst service, though, and stops when the service stops or restarts. To start something that should outlive it, use `systemd-run --user some-app`.
 
 ### State machines
 
-Most state follows from facts and `since()`. When the past cannot be read from the current facts, use a `state` fact. Rules with `set` actions are the transitions, and rules with outputs say what each state means:
+When the past cannot be read from the current facts, use a `state_machine` fact. It holds one of its states, and only its transitions move it:
 
 ```toml
 [fact.carry]
-state = ["off", "protecting"]
-
-[[rule]]  # unplugged: protect the lid
-while = "!ac"
-enter = [{ set = { carry = "protecting" } }]
-
-[[rule]]  # lid opened or plugged in again: stop
-while = "carry == 'protecting' && (!lid || ac)"
-enter = [{ set = { carry = "off" } }]
-
-[[rule]]  # or after 30 minutes
-while = "carry == 'protecting' && since('carry') > duration('30m')"
-enter = [{ set = { carry = "off" } }]
+state_machine = ["off", "protecting", "done"]   # the first is the initial state
+transitions = [
+  { from = "off",        to = "protecting", when = "!ac" },
+  { from = "protecting", to = "done",       when = "!lid" },
+  { from = "protecting", to = "done",       after = "30m", do = [{ notify = "Lid protection over" }] },
+  { from = "*",          to = "off",        when = "ac" },
+]
 
 [[rule]]
 while   = "carry == 'protecting'"
 inhibit = ["handle-lid-switch"]
 ```
+
+Unplugging starts the protection; opening the lid or 30 minutes end it, and only plugging in again resets it. The `done` state matters: transitions follow conditions, not changes, so with only `off` and `protecting`, opening the lid while unplugged would go to `off` and straight back to `protecting`, because `!ac` still holds.
+
+A transition has `from` (a state, a list, or `"*"` for any other state), `to`, and `when` (a condition), `after` (time spent in the current state) or both. `do` lists actions that run each time the transition is taken. In each evaluation the first transition in file order that leaves the current state and whose conditions hold is taken, and then the next one from the new state, so a chain of transitions that already hold happens at once. Outputs stay with rules, which read the state like any fact. `since('carry')` is the time since the last transition, and `after` is scheduled exactly.
+
+A machine keeps its state across restarts of whilst and reloads (if the state still exists), and starts over in its initial state after a reboot. `set` actions cannot write it. `whilst why carry` shows the state and the transitions out of it, with any condition that cannot be evaluated.
+
+Before state machines, the same was written with a `state` fact and one rule with a `set` action per transition. That still works, and a `state` fact is the right tool when rules really do decide the value.
+
+### Root without running whilst as root
+
+whilst runs as you and never as root. To have it do something that needs root, split it in three: whilst decides when (an ordinary rule), a fixed root-owned unit does the work (no arguments for anyone to steer), and a polkit rule lets your user start and stop exactly that unit. whilst then holds the unit with a `units` output on the system bus.
+
+**Waking the machine at a time.** Setting a wake alarm needs root. Let systemd do it with a timer whilst can arm and disarm:
+
+```ini
+# /etc/systemd/system/night-wake.timer
+[Timer]
+OnCalendar=*-*-* 03:00
+WakeSystem=true
+
+# /etc/systemd/system/night-wake.service
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/true
+```
+
+Allow `start` and `stop` of `night-wake.timer` in a polkit rule like the one under [Outputs](#outputs), then:
+
+```toml
+[[rule]]
+name  = "wake-for-work"
+while = "work_queued"
+units = [{ name = "night-wake.timer", bus = "system" }]
+```
+
+While work is queued the timer is armed and the machine wakes at 03:00, where other rules can keep it awake (`inhibit`) and suspend it when the work is done (a `dbus_call` to logind's `Suspend`). Writing to `/sys/class/rtc/rtc0/wakealarm` directly would also work with a udev rule, but that alarm is shared by the whole machine, so a careless write cancels someone else's wake-up.
+
+**Taking passwordless sudo away.** Granting root cannot be made safe by a rule engine: anything that can grant it is root. Keep the grant a deliberate act with a password, and let whilst only take it away, for example when you lock the screen or leave home:
+
+```ini
+# /etc/systemd/system/sudo-revoke.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/rm -f /etc/sudoers.d/90-temporary
+```
+
+```toml
+[[rule]]
+name  = "revoke-sudo"
+while = "locked || !home"
+units = [{ name = "sudo-revoke.service", bus = "system" }]
+```
+
+The polkit rule must allow both `start` and `stop` of `sudo-revoke.service` without a password: whilst starts it when the rule starts matching (which revokes) and stops it when the rule ends (which does nothing, and lets the next match revoke again). If the grant is a unit of its own, give the revoke unit `Conflicts=` on it so that revoking also stops the grant. Note `RuntimeMaxSec=` has no effect on `Type=oneshot` units, so a grant with a time limit needs a long-running unit or a timer.
 
 ## Command line
 

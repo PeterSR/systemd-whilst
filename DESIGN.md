@@ -153,6 +153,21 @@ inhibit = ["handle-lid-switch"]
 
 State facts are persisted to disk so they survive a restart of whilst.
 
+That takes four rules and hides the transitions among them. A `state_machine` fact (in the engine library) says the same in one place, with the transitions as data:
+
+```toml
+[fact.carry]
+state_machine = ["off", "protecting", "done"]
+transitions = [
+  { from = "off",        to = "protecting", when = "!ac" },
+  { from = "protecting", to = "done",       when = "!lid" },
+  { from = "protecting", to = "done",       after = "30m" },
+  { from = "*",          to = "off",        when = "ac" },
+]
+```
+
+The third state is needed because transitions follow conditions, not edges: the `!ac` rule above fires once when the plug is pulled, while the transition out of `off` holds for as long as the laptop is unplugged. A machine takes at most as many transitions in one evaluation as it has states, so a set of conditions that keeps it moving cannot spin.
+
 ## Expression language
 
 [CEL](https://cel.dev) via `cel.dev/cel-go`:
