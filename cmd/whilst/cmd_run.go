@@ -91,6 +91,7 @@ func cmdRun(args []string) error {
 		StatePath: systemd.StatePath(),
 		BootID:    systemd.BootID(),
 	})
+	hub.SetBatch(e.Batch)
 	if err := e.Restore(); err != nil {
 		slog.Warn("cannot restore state; starting fresh", "error", err)
 	}
@@ -124,7 +125,7 @@ func cmdRun(args []string) error {
 		return comp, nil
 	}
 	if !*noWatch {
-		if w, err := watch.New(ctx, 500*time.Millisecond, func() { reload("file change", false) }); err != nil {
+		if w, err := watch.New(ctx, 500*time.Millisecond, func() { reload("file change", false) }, watch.Options{Label: "config"}); err != nil {
 			slog.Warn("cannot watch the config for changes; use `whilst reload`", "error", err)
 		} else {
 			watcherPtr.Store(w)

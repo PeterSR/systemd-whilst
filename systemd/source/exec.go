@@ -7,11 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/PeterSR/systemd-whilst/systemd/watch"
 )
 
 // command runs a shell command and takes its stdout, exit status or JSON
@@ -146,7 +150,48 @@ type file struct {
 
 func (f *file) describe() string { return "file " + f.path }
 
-func (f *file) watch(context.Context, func(any), func()) error { return nil }
+// watch re-reads the file as soon as it changes. Each file fact has its own
+// inotify instance. The watcher is best effort: polling with `every` keeps
+// working when it cannot start or the directory goes away and comes back.
+func (f *file) watch(ctx context.Context, _ func(any), refresh func()) error {
+	if !watchable(f.path) {
+		return nil
+	}
+	var w *watch.Watcher
+	onChange := func() {
+		// Re-adds the directory if it was removed and recreated.
+		w.Set([]string{f.path})
+		refresh()
+	}
+	// w is assigned before the first event can fire: the watcher has no
+	// directories until Set below.
+	var err error
+	w, err = watch.New(ctx, 100*time.Millisecond, onChange,
+		watch.Options{Label: "file fact " + f.path, Modify: true, QuietMissing: true})
+	if err != nil {
+		slog.Warn("cannot watch file for changes; relying on every", "path", f.path, "error", err)
+		return nil
+	}
+	w.Set([]string{f.path})
+	return nil
+}
+
+// watchable reports whether inotify can report changes for path. It cannot
+// for /sys, /proc and /dev, also through a symlink that points there.
+func watchable(path string) bool {
+	paths := []string{filepath.Clean(path)}
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		paths = append(paths, real)
+	}
+	for _, p := range paths {
+		for _, pre := range []string{"/sys", "/proc", "/dev"} {
+			if p == pre || strings.HasPrefix(p, pre+"/") {
+				return false
+			}
+		}
+	}
+	return true
+}
 
 func (f *file) read(ctx context.Context) (any, error) {
 	fh, err := os.Open(f.path)

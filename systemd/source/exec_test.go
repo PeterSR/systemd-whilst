@@ -2,6 +2,8 @@ package source
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -67,5 +69,60 @@ func TestBackgroundJobDoesNotBlock(t *testing.T) {
 	out, _, _, err := RunShell(context.Background(), "setsid sleep 8 & echo hi", time.Minute, nil, true)
 	if err != nil || strings.TrimSpace(string(out)) != "hi" || time.Since(start) > 5*time.Second {
 		t.Fatalf("captured: %q %v %s", out, err, time.Since(start))
+	}
+}
+
+// A file fact re-reads soon after the file changes, long before `every`.
+func TestFileFactSeesChangeWithoutPolling(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state")
+	os.WriteFile(path, []byte("one"), 0o644)
+	tr := &triggered{fact: "f", spec: &Spec{Every: time.Hour}, r: &file{path: path}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	got := make(chan Update, 16)
+	if err := tr.Start(ctx, func(u Update) { got <- u }); err != nil {
+		t.Fatal(err)
+	}
+	wait := func(want string) {
+		t.Helper()
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case u := <-got:
+				if u.Err == nil && u.Value == want {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("never saw %q", want)
+			}
+		}
+	}
+	wait("one")
+	os.WriteFile(path, []byte("two"), 0o644)
+	wait("two")
+	// Replaced by rename, as editors do.
+	tmp := path + ".tmp"
+	os.WriteFile(tmp, []byte("three"), 0o644)
+	os.Rename(tmp, path)
+	wait("three")
+}
+
+func TestWatchable(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(dir, "battery")
+	if err := os.Symlink("/sys/class/power_supply", link); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]bool{
+		"/sys/class/power_supply/BAT0/capacity": false,
+		"/proc/loadavg":                         false,
+		"/dev/null":                             false,
+		"/sysfoo/x":                             true,
+		filepath.Join(dir, "plain"):             true,
+		link:                                    false,
+	} {
+		if got := watchable(path); got != want {
+			t.Errorf("watchable(%q) = %v, want %v", path, got, want)
+		}
 	}
 }

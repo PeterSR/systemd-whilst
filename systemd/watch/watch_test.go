@@ -13,7 +13,7 @@ func start(t *testing.T) (*Watcher, chan struct{}) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	ch := make(chan struct{}, 16)
-	w, err := New(ctx, 50*time.Millisecond, func() { ch <- struct{}{} })
+	w, err := New(ctx, 50*time.Millisecond, func() { ch <- struct{}{} }, Options{Label: "test"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,11 +103,59 @@ func TestWatchSymlinkedDirShared(t *testing.T) {
 // Set after the watcher stopped does nothing.
 func TestWatchSetAfterStop(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	w, err := New(ctx, time.Millisecond, func() {})
+	w, err := New(ctx, time.Millisecond, func() {}, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	cancel()
-	time.Sleep(1500 * time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
 	w.Set([]string{filepath.Join(t.TempDir(), "a.toml")})
+}
+
+func TestWatchStopsPromptlyOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	w, err := New(ctx, time.Millisecond, func() {}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Set([]string{filepath.Join(t.TempDir(), "a")})
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for {
+		w.mu.Lock()
+		stopped := w.fd < 0
+		w.mu.Unlock()
+		if stopped {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("watcher did not stop promptly after cancel")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A writer that keeps its fd open and never closes it is seen only with
+// Options.Modify.
+func TestWatchInPlaceWrite(t *testing.T) {
+	for _, modify := range []bool{false, true} {
+		path := filepath.Join(t.TempDir(), "state")
+		os.WriteFile(path, []byte("a"), 0o644)
+		ctx, cancel := context.WithCancel(context.Background())
+		ch := make(chan struct{}, 16)
+		w, err := New(ctx, 50*time.Millisecond, func() { ch <- struct{}{} }, Options{Modify: modify})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Set([]string{path})
+		f, err := os.OpenFile(path, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.WriteString("b")
+		expect(t, ch, modify, "in-place write")
+		f.Close()
+		cancel()
+	}
 }

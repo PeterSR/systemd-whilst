@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -19,9 +20,25 @@ import (
 const mask = unix.IN_CLOSE_WRITE | unix.IN_MOVED_TO | unix.IN_MOVED_FROM |
 	unix.IN_CREATE | unix.IN_DELETE | unix.IN_ATTRIB
 
-// Watcher watches a set of files.
+// Options tunes a watcher.
+type Options struct {
+	// Label names what is watched in log messages, such as "config" ("config
+	// watcher stopped", "cannot watch for config changes"). Default "file".
+	Label string
+	// Modify also reports in-place writes (IN_MODIFY), for a writer that
+	// keeps its file open instead of replacing the file or closing it.
+	Modify bool
+	// QuietMissing logs a directory that does not exist at debug level
+	// instead of as a warning.
+	QuietMissing bool
+}
+
+// Watcher watches a set of files. Each Watcher owns one inotify instance.
 type Watcher struct {
 	fd       int
+	mask     uint32
+	label    string
+	quiet    bool
 	delay    time.Duration
 	onChange func()
 
@@ -36,14 +53,30 @@ type Watcher struct {
 
 // New starts a watcher. onChange runs on the watcher's own goroutine, delay
 // after the last change in a burst. The watcher stops when ctx ends.
-func New(ctx context.Context, delay time.Duration, onChange func()) (*Watcher, error) {
+func New(ctx context.Context, delay time.Duration, onChange func(), opts Options) (*Watcher, error) {
 	fd, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
 	if err != nil {
 		return nil, err
 	}
-	w := &Watcher{fd: fd, delay: delay, onChange: onChange,
+	// The loop blocks in poll until an event or until this eventfd is
+	// written, which happens when ctx ends.
+	efd, err := unix.Eventfd(0, unix.EFD_CLOEXEC|unix.EFD_NONBLOCK)
+	if err != nil {
+		unix.Close(fd)
+		return nil, err
+	}
+	m := uint32(mask)
+	if opts.Modify {
+		m |= unix.IN_MODIFY
+	}
+	label := opts.Label
+	if label == "" {
+		label = "file"
+	}
+	w := &Watcher{fd: fd, mask: m, label: label, quiet: opts.QuietMissing,
+		delay: delay, onChange: onChange,
 		dirs: map[string]int{}, names: map[int]map[string]bool{}}
-	go w.loop(ctx)
+	go w.loop(ctx, efd)
 	return w, nil
 }
 
@@ -82,8 +115,13 @@ func (w *Watcher) Set(files []string) {
 			// another path, or still watched from before) returns its
 			// existing descriptor.
 			var err error
-			if wd, err = unix.InotifyAddWatch(w.fd, dir, mask); err != nil {
-				slog.Warn("cannot watch for config changes", "dir", dir, "error", err)
+			if wd, err = unix.InotifyAddWatch(w.fd, dir, w.mask); err != nil {
+				msg := fmt.Sprintf("cannot watch for %s changes", w.label)
+				if w.quiet && errors.Is(err, unix.ENOENT) {
+					slog.Debug(msg, "dir", dir, "error", err)
+				} else {
+					slog.Warn(msg, "dir", dir, "error", err)
+				}
 				continue
 			}
 		}
@@ -103,8 +141,22 @@ func (w *Watcher) Set(files []string) {
 	w.dirs, w.names = dirs, names
 }
 
-func (w *Watcher) loop(ctx context.Context) {
+func (w *Watcher) loop(ctx context.Context, efd int) {
+	stop := make(chan struct{})
+	woke := make(chan struct{})
+	go func() {
+		defer close(woke)
+		select {
+		case <-ctx.Done():
+			one := []byte{1, 0, 0, 0, 0, 0, 0, 0}
+			unix.Write(efd, one)
+		case <-stop:
+		}
+	}()
 	defer func() {
+		close(stop)
+		<-woke // nothing writes to efd after this, so closing it is safe
+		unix.Close(efd)
 		w.mu.Lock()
 		unix.Close(w.fd)
 		w.fd = -1
@@ -114,22 +166,26 @@ func (w *Watcher) loop(ctx context.Context) {
 		w.mu.Unlock()
 	}()
 	buf := make([]byte, 64*1024)
-	fds := []unix.PollFd{{Fd: int32(w.fd), Events: unix.POLLIN}}
+	fds := []unix.PollFd{
+		{Fd: int32(w.fd), Events: unix.POLLIN},
+		{Fd: int32(efd), Events: unix.POLLIN},
+	}
 	for ctx.Err() == nil {
-		n, err := unix.Poll(fds, 1000)
+		fds[0].Revents, fds[1].Revents = 0, 0
+		n, err := unix.Poll(fds, -1)
 		if err != nil && !errors.Is(err, unix.EINTR) {
-			slog.Warn("config watcher stopped", "error", err)
+			slog.Warn(w.label+" watcher stopped", "error", err)
 			return
 		}
-		if n <= 0 {
-			continue
+		if n <= 0 || fds[1].Revents != 0 {
+			continue // the loop condition sees a cancelled ctx
 		}
 		size, err := unix.Read(w.fd, buf)
 		if err != nil {
 			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR) {
 				continue
 			}
-			slog.Warn("config watcher stopped", "error", err)
+			slog.Warn(w.label+" watcher stopped", "error", err)
 			return
 		}
 		if w.relevant(buf[:size]) {
