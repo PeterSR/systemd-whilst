@@ -3,7 +3,7 @@ module github.com/PeterSR/systemd-whilst
 go 1.25
 
 require (
-	github.com/PeterSR/whilst v0.1.0
+	github.com/PeterSR/whilst v0.2.0
 	github.com/godbus/dbus/v5 v5.2.4
 	golang.org/x/sys v0.27.0
 )

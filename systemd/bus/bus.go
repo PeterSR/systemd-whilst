@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -43,7 +44,17 @@ type Hub struct {
 	// OnLost is called once if a connection drops. The daemon exits so that
 	// systemd restarts it with fresh connections.
 	OnLost func(bus string, err error)
+	// batch, when set, opens a batch around the subscribers of one signal
+	// (see SetBatch).
+	batch atomic.Pointer[func() (end func())]
 }
+
+// SetBatch makes the hub call begin before it hands one signal to more than
+// one subscriber, and the function begin returns after the last, so that
+// what they report from that signal is evaluated together (see
+// engine.Engine.Batch). Values a subscriber reports later, from a read the
+// signal started, are not covered. It may be called at any time.
+func (h *Hub) SetBatch(begin func() (end func())) { h.batch.Store(&begin) }
 
 type conn struct {
 	name   string
@@ -152,8 +163,18 @@ func (c *conn) dispatch(ch chan *dbus.Signal, h *Hub) {
 			}
 		}
 		c.mu.Unlock()
+		var end func()
+		if b := h.batch.Load(); b != nil && len(fns) > 1 {
+			// One PropertiesChanged can carry several properties that
+			// different facts watch; rules must not see some of them
+			// without the others.
+			end = (*b)()
+		}
 		for _, fn := range fns {
 			fn(sig)
+		}
+		if end != nil {
+			end()
 		}
 	}
 	// The channel is closed when the connection is lost, or by Close.
