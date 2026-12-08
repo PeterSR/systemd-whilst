@@ -15,6 +15,7 @@ import (
 	"github.com/PeterSR/systemd-whilst/systemd/action"
 	"github.com/PeterSR/systemd-whilst/systemd/bus"
 	"github.com/PeterSR/systemd-whilst/systemd/output"
+	"github.com/PeterSR/systemd-whilst/systemd/share"
 	"github.com/PeterSR/systemd-whilst/systemd/source"
 	"github.com/PeterSR/whilst/config"
 	"github.com/PeterSR/whilst/plugin"
@@ -48,9 +49,25 @@ func OfflineOutputs() []plugin.Output {
 	return []plugin.Output{output.NewInhibit(nil), output.NewUnits(nil, nil)}
 }
 
-// NewSource returns the engine's source factory for facts read through hub.
-func NewSource(hub *bus.Hub) func(*config.Fact) (plugin.Source, error) {
-	return source.Factory(hub)
+// NewSource returns the engine's source factory for facts read through hub:
+// the kinds of package source, and import facts, which read what another
+// application exports (a running whilst as "whilst", and the exporters in
+// extra, by the name a config gives in `from`). Use one factory for the life
+// of the engine.
+func NewSource(hub *bus.Hub, extra ...map[string]share.Address) func(*config.Fact) (plugin.Source, error) {
+	addrs := map[string]share.Address{}
+	for _, m := range extra {
+		for k, v := range m {
+			addrs[k] = v
+		}
+	}
+	own, imports := source.Factory(hub), share.NewImporter(hub, addrs)
+	return func(f *config.Fact) (plugin.Source, error) {
+		if f.Kind == config.SrcImport {
+			return imports.New(f)
+		}
+		return own(f)
+	}
 }
 
 // NewRunner starts the action runner; it stops when ctx is cancelled.

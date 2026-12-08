@@ -235,6 +235,8 @@ whilst presets [name]          list or print presets
 
 The running engine owns `io.github.PeterSR.Whilst` on the session bus, which the CLI uses. A temporary rule tied to a command or pid is attached to the CLI's bus connection and dropped when that connection goes away.
 
+The same object also shares facts with other applications (`Exports`, `ExportsChanged`, `Occurred`; see the README). The exporter keeps a copy of what it has sent, fed from the engine's export callbacks without blocking the engine, so `Exports` answers from a state that matches the signals sent so far. An importer shares one subscription and one `Exports` call among all import facts of an exporter, matches signals by the exporter's current owner (so another program that sends the same signals is ignored), and orders a late reply against signals that arrived while the call was out. Package `systemd/share` holds both sides, for reuse by other applications.
+
 ## Platform
 
 ### Dependencies

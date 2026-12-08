@@ -32,26 +32,43 @@ type Server struct {
 	reload Reloader
 }
 
-const introspection = `
-<node>
-  <interface name="` + Iface + `">
+const ownMembers = `
     <method name="Status"><arg direction="out" type="s"/></method>
     <method name="Ensure"><arg direction="in" type="s"/><arg direction="out" type="s"/></method>
     <method name="Release"><arg direction="in" type="s"/><arg direction="out" type="i"/></method>
-    <method name="Reload"><arg direction="out" type="s"/></method>
-  </interface>` + introspect.IntrospectDataString + `</node>`
+    <method name="Reload"><arg direction="out" type="s"/></method>`
+
+// Extension adds methods and signals to the interface Serve exports, such as
+// the fact sharing of package share.
+type Extension interface {
+	// Methods is a method table (see dbus.Conn.ExportMethodTable).
+	Methods() map[string]any
+	// Members is the introspection XML of the methods and signals.
+	Members() string
+}
 
 // Serve exports the engine on the session bus and claims the bus name. It
-// fails if another whilst already runs.
-func Serve(hub *bus.Hub, e *engine.Engine, reload Reloader) error {
+// fails if another whilst already runs. The extensions add their methods to
+// the same interface and path.
+func Serve(hub *bus.Hub, e *engine.Engine, reload Reloader, ext ...Extension) error {
 	c, err := hub.Conn(bus.Session)
 	if err != nil {
 		return err
 	}
 	s := &Server{e: e, reload: reload}
-	if err := c.Export(s, Path, Iface); err != nil {
+	methods := map[string]any{"Status": s.Status, "Ensure": s.Ensure, "Release": s.Release, "Reload": s.Reload}
+	members := ownMembers
+	for _, x := range ext {
+		for name, fn := range x.Methods() {
+			methods[name] = fn
+		}
+		members += x.Members()
+	}
+	if err := c.ExportMethodTable(methods, Path, Iface); err != nil {
 		return err
 	}
+	introspection := `<node><interface name="` + Iface + `">` + members + `
+  </interface>` + introspect.IntrospectDataString + `</node>`
 	if err := c.Export(introspect.Introspectable(introspection), Path, "org.freedesktop.DBus.Introspectable"); err != nil {
 		return err
 	}
@@ -73,10 +90,24 @@ func dbusErr(err error) *dbus.Error {
 	return dbus.NewError(Iface+".Error", []any{err.Error()})
 }
 
+// Status is what the Status method returns, as JSON: the engine's snapshot
+// and the names the config exports.
+type Status struct {
+	engine.Status
+	// Exports lists what the config shares with other applications: fact
+	// names and rule:NAME.
+	Exports []string `json:"exports,omitempty"`
+}
+
 // Status returns the engine snapshot as JSON.
 func (s *Server) Status() (string, *dbus.Error) {
-	var st engine.Status
-	if !s.e.Do(func() { st = s.e.Snapshot() }) {
+	var st Status
+	if !s.e.Do(func() {
+		st.Status = s.e.Snapshot()
+		for _, x := range s.e.Exports() {
+			st.Exports = append(st.Exports, x.Name)
+		}
+	}) {
 		return "", dbusErr(errStopping)
 	}
 	b, err := json.Marshal(st)
@@ -170,11 +201,20 @@ func (cl *Client) call(method string, args ...any) *dbus.Call {
 
 // Status fetches the engine snapshot.
 func (cl *Client) Status() (*engine.Status, error) {
+	st, err := cl.FullStatus()
+	if err != nil {
+		return nil, err
+	}
+	return &st.Status, nil
+}
+
+// FullStatus fetches the engine snapshot with the list of exports.
+func (cl *Client) FullStatus() (*Status, error) {
 	var raw string
 	if err := cl.call("Status").Store(&raw); err != nil {
 		return nil, err
 	}
-	var st engine.Status
+	var st Status
 	if err := json.Unmarshal([]byte(raw), &st); err != nil {
 		return nil, err
 	}

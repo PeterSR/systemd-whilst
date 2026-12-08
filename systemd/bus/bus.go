@@ -42,6 +42,9 @@ type Hub struct {
 	mu      sync.Mutex
 	conns   map[string]*conn
 	closing bool
+	// sessionAddr, when set, is the address the session connection goes to
+	// instead of the user's session bus (see NewHubAt).
+	sessionAddr string
 	// OnLost is called once if a connection drops. The daemon exits so that
 	// systemd restarts it with fresh connections.
 	OnLost func(bus string, err error)
@@ -81,6 +84,11 @@ type ownerSub struct {
 // NewHub returns a hub that connects lazily.
 func NewHub() *Hub { return &Hub{conns: map[string]*conn{}} }
 
+// NewHubAt returns a hub whose session connection goes to the bus at addr
+// instead of the user's session bus, such as a private bus for tests. The
+// system connection is unchanged.
+func NewHubAt(addr string) *Hub { return &Hub{conns: map[string]*conn{}, sessionAddr: addr} }
+
 // Conn returns the shared connection to a bus, connecting on first use.
 func (h *Hub) Conn(name string) (*dbus.Conn, error) {
 	c, err := h.get(name)
@@ -104,7 +112,11 @@ func (h *Hub) get(name string) (*conn, error) {
 	case System:
 		dc, err = dbus.ConnectSystemBus(dbus.WithSignalHandler(dbus.NewSequentialSignalHandler()))
 	case Session:
-		dc, err = dbus.ConnectSessionBus(dbus.WithSignalHandler(dbus.NewSequentialSignalHandler()))
+		if h.sessionAddr != "" {
+			dc, err = dbus.Connect(h.sessionAddr, dbus.WithSignalHandler(dbus.NewSequentialSignalHandler()))
+		} else {
+			dc, err = dbus.ConnectSessionBus(dbus.WithSignalHandler(dbus.NewSequentialSignalHandler()))
+		}
 	default:
 		return nil, fmt.Errorf("unknown bus %q", name)
 	}

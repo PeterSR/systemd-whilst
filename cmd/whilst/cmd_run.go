@@ -18,6 +18,7 @@ import (
 	"github.com/PeterSR/systemd-whilst/systemd"
 	"github.com/PeterSR/systemd-whilst/systemd/bus"
 	"github.com/PeterSR/systemd-whilst/systemd/ipc"
+	"github.com/PeterSR/systemd-whilst/systemd/share"
 	"github.com/PeterSR/systemd-whilst/systemd/watch"
 	"github.com/PeterSR/whilst/config"
 	"github.com/PeterSR/whilst/engine"
@@ -83,7 +84,14 @@ func cmdRun(args []string) error {
 		slog.Warn(w)
 	}
 
+	sessionConn, err := hub.Conn(bus.Session)
+	if err != nil {
+		return err
+	}
+	exporter := share.NewExporter(sessionConn, ipc.Path, ipc.Iface)
+	defer exporter.Close()
 	e := engine.New(comp, engine.Deps{
+		OnExport: exporter.OnExport, OnOccurrence: exporter.OnOccurrence,
 		Lifetimes: systemd.Lifetimes{Hub: hub},
 		NewSource: systemd.NewSource(hub),
 		Outputs:   outputs,
@@ -133,7 +141,7 @@ func cmdRun(args []string) error {
 		}
 	}
 
-	if err := ipc.Serve(hub, e, func() (*engine.Compiled, error) { return reload("whilst reload", true) }); err != nil {
+	if err := ipc.Serve(hub, e, func() (*engine.Compiled, error) { return reload("whilst reload", true) }, exporter); err != nil {
 		return err
 	}
 

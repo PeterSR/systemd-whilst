@@ -36,7 +36,7 @@ func cmdStatus(args []string) error {
 		return err
 	}
 	defer cl.Close()
-	st, err := cl.Status()
+	st, err := cl.FullStatus()
 	if err != nil {
 		return err
 	}
@@ -45,8 +45,41 @@ func cmdStatus(args []string) error {
 		enc.SetIndent("", "  ")
 		return enc.Encode(st)
 	}
-	printStatus(os.Stdout, st)
+	printStatus(os.Stdout, &st.Status)
+	printSharing(os.Stdout, st)
 	return nil
+}
+
+// printSharing lists what is exported to other applications, and where the
+// import facts come from and whether their exporter is there.
+func printSharing(w io.Writer, st *ipc.Status) {
+	var imports []engine.FactStatus
+	for _, f := range st.Facts {
+		if f.Kind == "import" {
+			imports = append(imports, f)
+		}
+	}
+	if len(st.Exports) == 0 && len(imports) == 0 {
+		return
+	}
+	if len(st.Exports) > 0 {
+		fmt.Fprintln(w, "\nExported to other applications")
+		for _, name := range st.Exports {
+			fmt.Fprintf(w, "  %s\n", name)
+		}
+	}
+	if len(imports) > 0 {
+		fmt.Fprintln(w, "\nImported from other applications")
+		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		for _, f := range imports {
+			line := fmt.Sprintf("  %s\t%s", f.Name, f.Source)
+			if f.Error != "" {
+				line += "  " + f.Error
+			}
+			fmt.Fprintln(tw, line)
+		}
+		tw.Flush()
+	}
 }
 
 func ago(t, now time.Time) string {

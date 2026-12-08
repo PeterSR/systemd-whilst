@@ -360,9 +360,48 @@ Config and state stay behind in `~/.config/whilst` and `~/.local/state/whilst`. 
 
 State lets `since()` and rule state survive a restart of whilst, so enter actions do not re-run. After a reboot, remembered values are treated as unconfirmed guesses: what changed while the machine was off was not observed, so it does not count as a change. Rule state and unit ownership are dropped after a reboot (the reboot undid what enter actions did and stopped the units), so rules start fresh and enter actions run again. State facts and temporary rules are kept across reboots.
 
+## Sharing facts with other applications
+
+An engine can publish facts and rule match states for others to read, over the session bus. In the exporting config, list what to share:
+
+```toml
+export = ["on_battery", "rule:presenting"]
+```
+
+In another application that embeds the engine, and in whilst itself, read it as an import fact (see CONFIG.md of the whilst engine for the config language):
+
+```toml
+[import.whilst]
+facts = { on_battery = "bool" }
+
+# or one fact, under another name, with a transform:
+[fact.battery]
+import = { from = "whilst", fact = "on_battery" }
+type = "bool"
+```
+
+`from = "whilst"` means a running whilst (`io.github.PeterSR.Whilst`). Another application names its exporters in its own table of bus names, object paths and interfaces. While the exporter is not running, the fact has no value (status shows `whilst is not running`). When it starts, its values arrive with their original change times. A fact the exporter does not export has no value either (`whilst does not export x`). An event fact (`event = true`) counts the occurrences the exporter reports as they happen; the value that was there when the importer connected is not an occurrence.
+
+`whilst status` lists what is exported and where each import comes from, and `whilst status --json` has an `exports` list besides the facts (each import fact's `source` says whether its exporter is running).
+
+To read the exports by hand:
+
+```
+busctl --user call io.github.PeterSR.Whilst /io/github/PeterSR/Whilst io.github.PeterSR.Whilst1 Exports
+busctl --user monitor io.github.PeterSR.Whilst
+```
+
+Each value is a JSON record with a kind tag per value, so integers and doubles stay apart (see the `share` package of the whilst engine). Rules are exported as `rule:NAME`, a bool.
+
+The package `systemd/share` does both halves for other applications: `share.NewExporter(conn, path, iface)` serves `Exports` and the signals under the application's own bus name (feed it from `engine.Deps.OnExport` and `OnOccurrence`; it never blocks the engine), and `share.NewImporter(hub, map[string]share.Address{...})` builds the sources of import facts, with one subscription per exporter however many facts read from it.
+
 ## D-Bus API
 
-The engine owns `io.github.PeterSR.Whilst` on the session bus, object `/io/github/PeterSR/Whilst`, interface `io.github.PeterSR.Whilst1`, with methods `Status() -> s` (JSON), `Ensure(s spec) -> s` (JSON `{"id": ..., "problems": [...]}`; the rule is applied before the reply), `Release(s id) -> i`, `Reload() -> s`.
+The engine owns `io.github.PeterSR.Whilst` on the session bus, object `/io/github/PeterSR/Whilst`, interface `io.github.PeterSR.Whilst1`, with methods `Status() -> s` (JSON, with an `exports` list), `Ensure(s spec) -> s` (JSON `{"id": ..., "problems": [...]}`; the rule is applied before the reply), `Release(s id) -> i`, `Reload() -> s`, and for sharing:
+
+- `Exports() -> a{ss}`: fact name (or `rule:NAME`) to its JSON, as of the changes sent so far. A name that is not exported is missing. A fact that is exported but has no value has `"has": false`.
+- signal `ExportsChanged(a{ss})`: only the entries that changed since the last signal.
+- signal `Occurred(s name, s json)`: each occurrence of an exported event fact, in order.
 
 ## Architecture
 
