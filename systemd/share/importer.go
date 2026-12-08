@@ -28,11 +28,20 @@ type Address struct {
 	Iface string
 }
 
+// busName returns the bus the address is on: "", "session" and "user" mean
+// the session bus, "system" the system bus. Anything else is returned as it
+// is, and valid reports it.
 func (a Address) busName() string {
-	if a.Bus == "" {
+	switch a.Bus {
+	case "", bus.Session, "user":
 		return bus.Session
 	}
 	return a.Bus
+}
+
+func (a Address) valid() bool {
+	b := a.busName()
+	return b == bus.Session || b == bus.System
 }
 
 // WhilstAddress is where a running whilst exports its facts.
@@ -99,6 +108,10 @@ func (im *Importer) New(f *config.Fact) (plugin.Source, error) {
 		}
 		sort.Strings(names)
 		s.unknown = fmt.Sprintf("no exporter named %q is configured (known: %s)", spec.From, strings.Join(names, ", "))
+		return s, nil
+	}
+	if !addr.valid() {
+		s.unknown = fmt.Sprintf("exporter %q is on an unknown bus %q (use session or system)", spec.From, addr.Bus)
 		return s, nil
 	}
 	s.addr = addr

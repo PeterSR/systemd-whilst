@@ -100,12 +100,14 @@ func cmdRun(args []string) error {
 		BootID:    systemd.BootID(),
 	})
 	hub.SetBatch(e.Batch)
-	// Everything the config exports is known to importers from the moment
-	// the name is claimed, if only as having no value yet.
-	exporter.Reset(e.Exports())
 	if err := e.Restore(); err != nil {
 		slog.Warn("cannot restore state; starting fresh", "error", err)
 	}
+	// Everything the config exports is known to importers from the moment
+	// the name is claimed: the restored value, or no value yet. This comes
+	// after Restore, so that Exports() does not say "no value" for what
+	// whilst remembers.
+	exporter.Reset(e.Exports())
 	// Catch signals before taking the bus name: with Type=dbus, systemd
 	// counts the service as started once the name is taken, and a reload
 	// (SIGHUP) right after must not kill the process.

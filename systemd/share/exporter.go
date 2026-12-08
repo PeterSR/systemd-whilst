@@ -86,13 +86,20 @@ type Exporter struct {
 
 	qmu    sync.Mutex
 	queue  []item
+	nocc   int // occurrences in queue
 	closed bool
 	wake   chan struct{}
 	done   chan struct{}
 	exited chan struct{}
 
-	// smu orders what is sent against the snapshot Exports answers from:
-	// published is exactly the fold of the changes sent so far.
+	// emu is held while one item is sent, so Exports() answers between
+	// items, never between a signal and the state that follows it. It is
+	// held across the D-Bus write, so nothing on the engine goroutine may
+	// take it.
+	emu sync.Mutex
+	// smu guards published and names. It is never held across a D-Bus
+	// write, so Reset, which runs on the engine goroutine, never waits on
+	// the bus.
 	smu       sync.Mutex
 	published map[string]string
 	// names is what the engine exports now, once Reset has said so. A
@@ -106,6 +113,8 @@ type item struct {
 	occurrence *engine.Exported
 	removed    []string
 }
+
+func (it item) empty() bool { return it.changes == nil && it.occurrence == nil && it.removed == nil }
 
 // NewExporter returns an exporter that sends its signals from path with the
 // given interface name on conn, and starts its sending goroutine. Close it
@@ -150,21 +159,18 @@ func (x *Exporter) OnOccurrence(occurrence engine.Exported) {
 	if x.closed {
 		return
 	}
-	n := 0
-	for _, it := range x.queue {
-		if it.occurrence != nil {
-			n++
-		}
-	}
-	if n >= maxQueuedOccurrences {
+	if x.nocc >= maxQueuedOccurrences {
+		// Drop the oldest; the queue starts with it, or nearly.
 		for i, it := range x.queue {
 			if it.occurrence != nil {
-				x.queue = append(x.queue[:i], x.queue[i+1:]...)
+				x.queue[i] = item{}
+				x.nocc--
 				break
 			}
 		}
 		slog.Warn("sharing: too many occurrences waiting to be sent; dropped the oldest", "interface", x.iface)
 	}
+	x.nocc++
 	x.queue = append(x.queue, item{occurrence: &occurrence})
 	x.signal()
 }
@@ -184,7 +190,7 @@ func (x *Exporter) Close() {
 		return
 	}
 	x.closed = true
-	x.queue = nil
+	x.queue, x.nocc = nil, 0
 	close(x.done)
 	x.qmu.Unlock()
 	<-x.exited
@@ -205,7 +211,11 @@ func (x *Exporter) run() {
 				break
 			}
 			it := x.queue[0]
+			x.queue[0] = item{}
 			x.queue = x.queue[1:]
+			if it.occurrence != nil {
+				x.nocc--
+			}
 			x.qmu.Unlock()
 			x.send(it)
 		}
@@ -213,6 +223,11 @@ func (x *Exporter) run() {
 }
 
 func (x *Exporter) send(it item) {
+	if it.empty() {
+		return
+	}
+	x.emu.Lock()
+	defer x.emu.Unlock()
 	if it.occurrence != nil {
 		s := encodeEntry(*it.occurrence)
 		if err := x.conn.Emit(x.path, x.iface+"."+SignalOccurred, it.occurrence.Name, s); err != nil {
@@ -231,26 +246,30 @@ func (x *Exporter) send(it item) {
 		}
 		return
 	}
-	x.smu.Lock()
-	defer x.smu.Unlock()
 	out := make(map[string]string, len(it.changes))
+	x.smu.Lock()
 	for name, c := range it.changes {
-		if x.names != nil && !x.names[name] {
-			continue
+		if x.names == nil || x.names[name] {
+			out[name] = encodeEntry(c)
 		}
-		out[name] = encodeEntry(c)
 	}
+	x.smu.Unlock()
 	if len(out) == 0 {
 		return
 	}
-	// Exports() answers from published, so it only takes what was sent.
 	if err := x.conn.Emit(x.path, x.iface+"."+SignalChanged, out); err != nil {
 		slog.Debug("sharing: cannot send a change", "error", err)
 		return
 	}
+	// Exports() answers from published, so it only takes what was sent. A
+	// name a reload removed meanwhile stays removed.
+	x.smu.Lock()
 	for name, s := range out {
-		x.published[name] = s
+		if x.names == nil || x.names[name] {
+			x.published[name] = s
+		}
 	}
+	x.smu.Unlock()
 }
 
 // Reset tells the exporter what the engine exports now, from
@@ -316,6 +335,8 @@ func encodeEntry(e engine.Exported) string {
 // Snapshot returns what Exports answers: the JSON of every export, by name,
 // as of the changes sent so far.
 func (x *Exporter) Snapshot() map[string]string {
+	x.emu.Lock()
+	defer x.emu.Unlock()
 	x.smu.Lock()
 	defer x.smu.Unlock()
 	out := make(map[string]string, len(x.published))

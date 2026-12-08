@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -188,10 +189,10 @@ func (l *link) run() {
 
 func (l *link) handle(ev any) {
 	switch ev.(type) {
-	case evSignal, evReply:
-		// Everything one signal or one reply tells the sources is
-		// evaluated together, so rules never see some names changed
-		// without the others.
+	case evSignal, evReply, evOwner, evAdd:
+		// Everything one signal or one reply tells the sources, or one
+		// owner change, is evaluated together, so rules never see some
+		// names changed without the others.
 		defer l.im.hub.BeginBatch()()
 	}
 	switch ev := ev.(type) {
@@ -341,11 +342,19 @@ func (l *link) reply(ev evReply) {
 	}
 }
 
+// fromNames names the exporter in a message: the first of the names the
+// sources use for it, so that the message does not change from run to run.
 func (l *link) fromNames() string {
+	name := ""
 	for r := range l.regs {
-		return r.src.from
+		if name == "" || r.src.from < name {
+			name = r.src.from
+		}
 	}
-	return l.addr.Name
+	if name == "" {
+		return l.addr.Name
+	}
+	return name
 }
 
 func (l *link) signal(ev evSignal) {
@@ -362,14 +371,22 @@ func (l *link) signal(ev evSignal) {
 		// Remember every name, held by a source or not: a reply to a
 		// call that started earlier must not overwrite it, and a source
 		// that joins later starts from it.
+		//
+		// Known limit: an Exports() reply comes back on its own path, so
+		// it can overtake older signals still waiting on the hub's
+		// dispatch goroutine, and a value can then go new, old, new. The
+		// signals that follow put it right, within milliseconds of
+		// connecting.
+		modes := make(map[string]int, len(changes))
 		for name, raw := range changes {
+			modes[name] = changeMode(l.state[name].raw, raw)
 			l.touched[name] = l.im.seq.Add(1)
 			l.state[name] = entry{raw: raw}
 		}
 		for r := range l.regs {
 			name := r.src.remote
 			if raw, ok := changes[name]; ok {
-				l.deliver(r, raw, modeChange, l.touched[name])
+				l.deliver(r, raw, modes[name], l.touched[name])
 			}
 		}
 	case SignalOccurred:
@@ -388,6 +405,26 @@ func (l *link) signal(ev evSignal) {
 			}
 		}
 	}
+}
+
+// changeMode says whether an entry of ExportsChanged is a real change: the
+// link held a value for the name from this owner, and the new one differs
+// from it. A name that was absent, had no value, or only changed its change
+// time or its provisional mark is a snapshot, as is anything that does not
+// decode (it is reported as gone anyway).
+func changeMode(oldRaw, newRaw string) int {
+	if oldRaw == "" || len(oldRaw) > maxEntryBytes || len(newRaw) > maxEntryBytes {
+		return modeResync
+	}
+	old, err := wshare.Decode([]byte(oldRaw))
+	if err != nil || !old.Has {
+		return modeResync
+	}
+	cur, err := wshare.Decode([]byte(newRaw))
+	if err != nil || !cur.Has || reflect.DeepEqual(old.Value, cur.Value) {
+		return modeResync
+	}
+	return modeChange
 }
 
 // deliver gives one source what the exporter said about its name. Values
@@ -414,6 +451,13 @@ func (l *link) deliver(r *reg, raw string, mode int, seq int64) {
 		return
 	}
 	if !e.Has {
+		if e.Event {
+			// An event that has not occurred is a state, not a failure.
+			u := wshare.Update(r.src.fact, e)
+			u.Gone = name + " has not occurred yet"
+			r.send(u, seq)
+			return
+		}
 		r.send(plugin.Update{Gone: fmt.Sprintf("%s has no value for %s", from, name)}, seq)
 		return
 	}

@@ -481,6 +481,12 @@ type node struct {
 
 func startNode(t *testing.T, hub *bus.Hub, toml string, importer *Importer) *node {
 	t.Helper()
+	return startNodeWithState(t, hub, toml, importer, "")
+}
+
+// startNodeWithState is startNode with a state file to restore from.
+func startNodeWithState(t *testing.T, hub *bus.Hub, toml string, importer *Importer, statePath string) *node {
+	t.Helper()
 	reg := config.NewRegistry()
 	reg.AddFactKind(config.FactKind{Name: "feed", Parse: func(any, map[string]any) (config.FactSpec, error) { return feedSpec{}, nil }})
 	path := filepath.Join(t.TempDir(), "config.toml")
@@ -503,6 +509,7 @@ func startNode(t *testing.T, hub *bus.Hub, toml string, importer *Importer) *nod
 	n.x = NewExporter(conn, testPath, testIface)
 	n.e = engine.New(comp, engine.Deps{
 		OnExport: n.x.OnExport, OnOccurrence: n.x.OnOccurrence,
+		StatePath: statePath, BootID: "boot",
 		NewSource: func(f *config.Fact) (plugin.Source, error) {
 			if f.Kind == config.SrcImport && importer != nil {
 				return importer.New(f)
@@ -516,6 +523,9 @@ func startNode(t *testing.T, hub *bus.Hub, toml string, importer *Importer) *nod
 	// As whilst does: rules evaluate what one signal brings together, and
 	// the exporter knows every export before the engine runs.
 	hub.SetBatch(n.e.Batch)
+	if err := n.e.Restore(); err != nil {
+		t.Fatal(err)
+	}
 	n.x.Reset(n.e.Exports())
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
