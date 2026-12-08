@@ -72,11 +72,8 @@ func printSharing(w io.Writer, st *ipc.Status) {
 		fmt.Fprintln(w, "\nImported from other applications")
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 		for _, f := range imports {
-			line := fmt.Sprintf("  %s\t%s", f.Name, f.Source)
-			if f.Error != "" {
-				line += "  " + f.Error
-			}
-			fmt.Fprintln(tw, line)
+			// The error is under Facts already.
+			fmt.Fprintf(tw, "  %s\t%s\n", f.Name, f.Source)
 		}
 		tw.Flush()
 	}

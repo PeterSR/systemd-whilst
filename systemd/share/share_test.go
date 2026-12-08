@@ -77,6 +77,7 @@ type fake struct {
 	mu      sync.Mutex
 	entries map[string]string
 	gate    chan struct{} // when set, replies wait for it after reading
+	failure *dbus.Error   // when set, replies fail with it (after the gate)
 	calls   atomic.Int32
 }
 
@@ -110,6 +111,12 @@ func (f *fake) exports() (map[string]string, *dbus.Error) {
 	f.calls.Add(1)
 	if gate != nil {
 		<-gate
+	}
+	f.mu.Lock()
+	failure := f.failure
+	f.mu.Unlock()
+	if failure != nil {
+		return nil, failure
 	}
 	return out, nil
 }
@@ -370,22 +377,28 @@ func TestGarbage(t *testing.T) {
 
 func TestExportsCallFails(t *testing.T) {
 	addr := startBus(t)
-	// An owner that has no Exports method: reported, and retried.
+	// An owner whose Exports method fails: reported, and retried.
 	c, err := dbus.Connect(addr)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { c.Close() })
 	c.RequestName(testName, dbus.NameFlagDoNotQueue)
-	ch, _ := startImport(t, newHub(t, addr), "node", "a", false)
-	if u := next(t, ch); !strings.Contains(u.Gone, "cannot read what node exports") {
-		t.Fatalf("got %+v", u)
-	}
+	var failing atomic.Bool
+	failing.Store(true)
 	if err := c.ExportMethodTable(map[string]any{"Exports": func() (map[string]string, *dbus.Error) {
+		if failing.Load() {
+			return nil, dbus.NewError("org.example.Error", []any{"busy"})
+		}
 		return map[string]string{"a": entryJSON(t, "a", true, time.Time{})}, nil
 	}}, testPath, testIface); err != nil {
 		t.Fatal(err)
 	}
+	ch, _ := startImport(t, newHub(t, addr), "node", "a", false)
+	if u := next(t, ch); !strings.Contains(u.Gone, "cannot read what node exports") {
+		t.Fatalf("got %+v", u)
+	}
+	failing.Store(false)
 	if u := next(t, ch); u.Value != true {
 		t.Fatalf("got %+v", u)
 	}
@@ -396,10 +409,11 @@ func TestSourceStopsWithItsContext(t *testing.T) {
 	f := newFake(t, addr, testName, map[string]string{"a": entryJSON(t, "a", int64(1), time.Time{})})
 	hub := newHub(t, addr)
 	im := NewImporter(hub, map[string]Address{"node": testAddr})
+	im.grace = 50 * time.Millisecond
 	ch, cancel := startWith(t, im, "node", "a", false)
 	next(t, ch)
 	cancel()
-	time.Sleep(200 * time.Millisecond)
+	time.Sleep(300 * time.Millisecond) // the link outlives its last source by the grace
 	im.mu.Lock()
 	n := len(im.links)
 	im.mu.Unlock()
@@ -499,6 +513,10 @@ func startNode(t *testing.T, hub *bus.Hub, toml string, importer *Importer) *nod
 			return nil, nil
 		},
 	})
+	// As whilst does: rules evaluate what one signal brings together, and
+	// the exporter knows every export before the engine runs.
+	hub.SetBatch(n.e.Batch)
+	n.x.Reset(n.e.Exports())
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); _ = n.e.Run(ctx) }()

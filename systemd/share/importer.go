@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 
@@ -55,6 +56,8 @@ type Importer struct {
 	// one it already took.
 	seq atomic.Int64
 
+	grace time.Duration // how long a link outlives its last source
+
 	mu    sync.Mutex
 	links map[Address]*link
 }
@@ -67,8 +70,17 @@ func NewImporter(hub *bus.Hub, addrs map[string]Address) *Importer {
 	for k, v := range addrs {
 		m[k] = v
 	}
-	return &Importer{hub: hub, addrs: m, links: map[Address]*link{}}
+	im := &Importer{hub: hub, addrs: m, links: map[Address]*link{}, grace: defaultLinkGrace}
+	// Sequence 0 means "unordered" to the engine, so the first call's
+	// reply must not carry it.
+	im.seq.Store(1)
+	return im
 }
+
+// defaultLinkGrace is how long a link outlives its last source. A reload
+// replaces every source, and the link they share is reused if the new ones
+// start within this time.
+const defaultLinkGrace = 5 * time.Second
 
 // New builds the source of an import fact, or returns nil for a fact of
 // another kind. An exporter name that is not known gives a source that
@@ -98,10 +110,15 @@ func (im *Importer) Factory() func(*config.Fact) (plugin.Source, error) { return
 
 // acquire returns the link to an exporter, starting it if it is new.
 func (im *Importer) acquire(a Address) (*link, error) {
+	a.Bus = a.busName() // "" and "session" are one bus
 	im.mu.Lock()
 	defer im.mu.Unlock()
 	if l := im.links[a]; l != nil {
 		l.refs++
+		if l.idle != nil {
+			l.idle.Stop()
+			l.idle = nil
+		}
 		return l, nil
 	}
 	l, err := newLink(im, a)
@@ -113,17 +130,27 @@ func (im *Importer) acquire(a Address) (*link, error) {
 	return l, nil
 }
 
+// release gives a source's hold on a link back. The link stays for linkGrace
+// in case a reload starts new sources for the same exporter.
 func (im *Importer) release(l *link) {
 	im.mu.Lock()
+	defer im.mu.Unlock()
 	l.refs--
-	last := l.refs == 0
-	if last && im.links[l.addr] == l {
+	if l.refs > 0 || im.links[l.addr] != l {
+		return
+	}
+	var t *time.Timer
+	t = time.AfterFunc(im.grace, func() {
+		im.mu.Lock()
+		if l.refs > 0 || l.idle != t || im.links[l.addr] != l {
+			im.mu.Unlock()
+			return
+		}
 		delete(im.links, l.addr)
-	}
-	im.mu.Unlock()
-	if last {
+		im.mu.Unlock()
 		l.stop()
-	}
+	})
+	l.idle = t
 }
 
 // importSource is the source of one import fact.

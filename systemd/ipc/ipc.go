@@ -60,6 +60,9 @@ func Serve(hub *bus.Hub, e *engine.Engine, reload Reloader, ext ...Extension) er
 	members := ownMembers
 	for _, x := range ext {
 		for name, fn := range x.Methods() {
+			if _, taken := methods[name]; taken {
+				return fmt.Errorf("an extension cannot replace the method %s", name)
+			}
 			methods[name] = fn
 		}
 		members += x.Members()

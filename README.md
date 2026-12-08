@@ -380,7 +380,7 @@ import = { from = "whilst", fact = "on_battery" }
 type = "bool"
 ```
 
-`from = "whilst"` means a running whilst (`io.github.PeterSR.Whilst`). Another application names its exporters in its own table of bus names, object paths and interfaces. While the exporter is not running, the fact has no value (status shows `whilst is not running`). When it starts, its values arrive with their original change times. A fact the exporter does not export has no value either (`whilst does not export x`). An event fact (`event = true`) counts the occurrences the exporter reports as they happen; the value that was there when the importer connected is not an occurrence.
+`from = "whilst"` means a running whilst (`io.github.PeterSR.Whilst`). Another application names its exporters in its own table of bus names, object paths and interfaces. While the exporter is not running, the fact has no value (status shows `whilst is not running`). When it starts, its values arrive with their original change times. A fact the exporter does not export has no value either (`whilst does not export x`), and neither does one it exports but does not know yet (`whilst has no value for x`); a whilst that is too old to share facts shows `whilst is too old to share facts` and is asked again only when it restarts. An event fact (`event = true`) counts the occurrences the exporter reports as they happen; the value that was there when the importer connected, and values read again after a reload or a reconnect, are not occurrences. Everything one signal changes is evaluated together, so a rule never sees some of the changed facts without the others.
 
 `whilst status` lists what is exported and where each import comes from, and `whilst status --json` has an `exports` list besides the facts (each import fact's `source` says whether its exporter is running).
 
@@ -393,14 +393,14 @@ busctl --user monitor io.github.PeterSR.Whilst
 
 Each value is a JSON record with a kind tag per value, so integers and doubles stay apart (see the `share` package of the whilst engine). Rules are exported as `rule:NAME`, a bool.
 
-The package `systemd/share` does both halves for other applications: `share.NewExporter(conn, path, iface)` serves `Exports` and the signals under the application's own bus name (feed it from `engine.Deps.OnExport` and `OnOccurrence`; it never blocks the engine), and `share.NewImporter(hub, map[string]share.Address{...})` builds the sources of import facts, with one subscription per exporter however many facts read from it.
+The package `systemd/share` does both halves for other applications: `share.NewExporter(conn, path, iface)` serves `Exports` and the signals under the application's own bus name (feed it from `engine.Deps.OnExport` and `OnOccurrence`; it never blocks the engine), and `share.NewImporter(hub, map[string]share.Address{...})` builds the sources of import facts, with one subscription per exporter however many facts read from it. The exporter must be told what the engine exports: call `Exporter.Reset(engine.Exports())` before the engine runs and again after each reload (on the engine goroutine, with `Do`), and set `hub.SetBatch(engine.Batch)` on the importing hub.
 
 ## D-Bus API
 
 The engine owns `io.github.PeterSR.Whilst` on the session bus, object `/io/github/PeterSR/Whilst`, interface `io.github.PeterSR.Whilst1`, with methods `Status() -> s` (JSON, with an `exports` list), `Ensure(s spec) -> s` (JSON `{"id": ..., "problems": [...]}`; the rule is applied before the reply), `Release(s id) -> i`, `Reload() -> s`, and for sharing:
 
-- `Exports() -> a{ss}`: fact name (or `rule:NAME`) to its JSON, as of the changes sent so far. A name that is not exported is missing. A fact that is exported but has no value has `"has": false`.
-- signal `ExportsChanged(a{ss})`: only the entries that changed since the last signal.
+- `Exports() -> a{ss}`: fact name (or `rule:NAME`) to its JSON, as of the changes sent so far. A name that is not exported is missing, and every configured export is listed from the start, a fact that is exported but has no value (yet) with `"has": false`.
+- signal `ExportsChanged(a{ss})`: only the entries that changed since the last signal. A name that a reload stopped exporting is sent with an empty string, and is missing from `Exports()` from then on.
 - signal `Occurred(s name, s json)`: each occurrence of an exported event fact, in order.
 
 ## Architecture

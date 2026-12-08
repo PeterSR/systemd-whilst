@@ -60,6 +60,18 @@ type Hub struct {
 // signal started, are not covered. It may be called at any time.
 func (h *Hub) SetBatch(begin func() (end func())) { h.batch.Store(&begin) }
 
+// BeginBatch opens a batch with the function SetBatch set, for code that
+// reports several things at once from a goroutine of its own. It returns a
+// function that ends it; with no batch function set, that does nothing.
+func (h *Hub) BeginBatch() (end func()) {
+	if b := h.batch.Load(); b != nil {
+		if end = (*b)(); end != nil {
+			return end
+		}
+	}
+	return func() {}
+}
+
 type conn struct {
 	name   string
 	c      *dbus.Conn

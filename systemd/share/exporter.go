@@ -39,6 +39,7 @@ package share
 import (
 	"fmt"
 	"log/slog"
+	"sort"
 	"sync"
 
 	"github.com/godbus/dbus/v5"
@@ -94,11 +95,16 @@ type Exporter struct {
 	// published is exactly the fold of the changes sent so far.
 	smu       sync.Mutex
 	published map[string]string
+	// names is what the engine exports now, once Reset has said so. A
+	// change for any other name is dropped, so a name a reload removed
+	// cannot come back from something still queued.
+	names map[string]bool
 }
 
 type item struct {
 	changes    map[string]engine.Exported
 	occurrence *engine.Exported
+	removed    []string
 }
 
 // NewExporter returns an exporter that sends its signals from path with the
@@ -214,18 +220,83 @@ func (x *Exporter) send(it item) {
 		}
 		return
 	}
-	out := make(map[string]string, len(it.changes))
-	for name, c := range it.changes {
-		out[name] = encodeEntry(c)
+	if it.removed != nil {
+		// An empty entry says the name is not exported any more.
+		out := make(map[string]string, len(it.removed))
+		for _, name := range it.removed {
+			out[name] = ""
+		}
+		if err := x.conn.Emit(x.path, x.iface+"."+SignalChanged, out); err != nil {
+			slog.Debug("sharing: cannot send a removal", "error", err)
+		}
+		return
 	}
 	x.smu.Lock()
 	defer x.smu.Unlock()
+	out := make(map[string]string, len(it.changes))
+	for name, c := range it.changes {
+		if x.names != nil && !x.names[name] {
+			continue
+		}
+		out[name] = encodeEntry(c)
+	}
+	if len(out) == 0 {
+		return
+	}
+	// Exports() answers from published, so it only takes what was sent.
+	if err := x.conn.Emit(x.path, x.iface+"."+SignalChanged, out); err != nil {
+		slog.Debug("sharing: cannot send a change", "error", err)
+		return
+	}
 	for name, s := range out {
 		x.published[name] = s
 	}
-	if err := x.conn.Emit(x.path, x.iface+"."+SignalChanged, out); err != nil {
-		slog.Debug("sharing: cannot send a change", "error", err)
+}
+
+// Reset tells the exporter what the engine exports now, from
+// engine.Exports(). Call it once before the engine runs (and before the bus
+// name is claimed), so that a fact that is exported but not known yet reads
+// as having no value rather than as not exported, and again after each
+// reload, on the engine goroutine (engine.Do), so that names the config no
+// longer exports disappear from Exports() and are announced as removed: an
+// ExportsChanged entry with an empty string.
+func (x *Exporter) Reset(exports []engine.Exported) {
+	names := make(map[string]bool, len(exports))
+	for _, e := range exports {
+		names[e.Name] = true
 	}
+	x.smu.Lock()
+	first := x.names == nil
+	var removed []string
+	for name := range x.published {
+		if !names[name] {
+			delete(x.published, name)
+			removed = append(removed, name)
+		}
+	}
+	var added []engine.Exported
+	for _, e := range exports {
+		if first {
+			if _, ok := x.published[e.Name]; !ok {
+				x.published[e.Name] = encodeEntry(e)
+			}
+		} else if !x.names[e.Name] {
+			added = append(added, e)
+		}
+	}
+	x.names = names
+	x.smu.Unlock()
+	sort.Strings(removed)
+	if len(removed) > 0 {
+		x.qmu.Lock()
+		if !x.closed {
+			x.queue = append(x.queue, item{removed: removed})
+			x.signal()
+		}
+		x.qmu.Unlock()
+	}
+	// A name that is new to the exporter is announced like any change.
+	x.OnExport(added)
 }
 
 // encodeEntry returns the JSON of one export. A value the codec cannot
@@ -236,7 +307,7 @@ func encodeEntry(e engine.Exported) string {
 		slog.Warn("sharing: cannot encode a value; sharing it as having none", "name", e.Name, "error", err)
 		b, err = wshare.Encode(engine.Exported{Name: e.Name, Type: e.Type, Event: e.Event})
 		if err != nil {
-			return ""
+			return `{"has":false}`
 		}
 	}
 	return string(b)

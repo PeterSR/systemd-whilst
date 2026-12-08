@@ -2,6 +2,7 @@ package share
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -15,11 +16,25 @@ import (
 	wshare "github.com/PeterSR/whilst/share"
 )
 
-// entry is what is known about one exported name.
+// entry is what is known about one exported name: its JSON as the exporter
+// last sent it. An empty raw means the name is not exported. It is decoded
+// when delivered, because the reason a source reports depends on which
+// exporter name it was configured with.
 type entry struct {
-	exp  wshare.Exported
-	gone string // when not empty the fact has no value, for this reason
+	raw string
 }
+
+// How a delivery counts for an event fact.
+const (
+	// modeChange is an entry of an ExportsChanged signal: an occurrence
+	// when the importing fact is an event and the export is not.
+	modeChange = iota
+	// modeResync is a value read from an Exports() reply, or handed again
+	// to a source that was added later. It is never an occurrence.
+	modeResync
+	// modeOccurred is an Occurred signal.
+	modeOccurred
+)
 
 // Events the link's worker handles, in the order they happened.
 type (
@@ -49,7 +64,8 @@ type (
 type link struct {
 	im   *Importer
 	addr Address
-	refs int // guarded by im.mu
+	refs int         // guarded by im.mu
+	idle *time.Timer // guarded by im.mu; set while no source uses the link
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -68,6 +84,7 @@ type link struct {
 	ownerEvents int
 	gen         int // changes with the owner
 	loaded      bool
+	tooOld      bool // the owner has no Exports method
 	inflight    bool
 	failures    int
 	state       map[string]entry
@@ -170,6 +187,13 @@ func (l *link) run() {
 }
 
 func (l *link) handle(ev any) {
+	switch ev.(type) {
+	case evSignal, evReply:
+		// Everything one signal or one reply tells the sources is
+		// evaluated together, so rules never see some names changed
+		// without the others.
+		defer l.im.hub.BeginBatch()()
+	}
 	switch ev := ev.(type) {
 	case evAdd:
 		l.regs[ev.r] = struct{}{}
@@ -197,7 +221,11 @@ func (l *link) added(r *reg) {
 		r.send(plugin.Update{Gone: r.src.from + " is not running"}, l.im.seq.Add(1))
 	default:
 		if en, ok := l.state[r.src.remote]; ok {
-			l.deliver(r, en, false, l.im.seq.Add(1))
+			l.deliver(r, en.raw, modeResync, l.im.seq.Add(1))
+		} else if l.tooOld {
+			r.send(plugin.Update{Gone: r.src.from + " is too old to share facts"}, l.im.seq.Add(1))
+		} else if l.loaded {
+			l.deliver(r, "", modeResync, l.im.seq.Add(1))
 		} else if !l.inflight {
 			l.call()
 		}
@@ -217,7 +245,7 @@ func (l *link) ownerChanged(ev evOwner) {
 	}
 	l.ownerKnown, l.owner = true, ev.owner
 	l.gen++
-	l.loaded, l.inflight, l.failures = false, false, 0
+	l.loaded, l.inflight, l.tooOld, l.failures = false, false, false, 0
 	l.state = map[string]entry{}
 	l.touched = map[string]int64{}
 	l.running.Store(ev.owner != "")
@@ -259,11 +287,27 @@ func (l *link) reply(ev evReply) {
 	}
 	l.inflight = false
 	if ev.err != nil {
+		var de dbus.Error
+		if errors.As(ev.err, &de) && (de.Name == "org.freedesktop.DBus.Error.UnknownMethod" || de.Name == "org.freedesktop.DBus.Error.UnknownInterface") {
+			// An exporter from before fact sharing. Asking again would
+			// not help; a new owner is asked.
+			l.tooOld = true
+			seq := l.im.seq.Add(1)
+			for r := range l.regs {
+				r.send(plugin.Update{Gone: r.src.from + " is too old to share facts"}, seq)
+			}
+			return
+		}
 		l.failures++
 		reason := fmt.Sprintf("cannot read what %s exports: %v", l.fromNames(), ev.err)
 		slog.Debug("sharing: Exports() failed", "exporter", l.addr.Name, "error", ev.err)
 		seq := l.im.seq.Add(1)
 		for r := range l.regs {
+			// A signal that arrived after the call started told this
+			// source more than the failure does.
+			if l.touched[r.src.remote] > ev.before {
+				continue
+			}
 			r.send(plugin.Update{Gone: reason}, seq)
 		}
 		delay := time.Second << min(l.failures-1, 5)
@@ -277,25 +321,23 @@ func (l *link) reply(ev evReply) {
 	}
 	l.loaded = true
 	l.failures = 0
-	done := map[string]bool{}
+	// A signal that arrived after the call started is newer than the
+	// answer, whatever order they reached us in. Every other name is kept,
+	// held by a source yet or not, for the sources that join later.
+	for name, raw := range ev.entries {
+		if l.touched[name] <= ev.before {
+			l.state[name] = entry{raw: raw}
+		}
+	}
 	for r := range l.regs {
 		name := r.src.remote
-		if !done[name] {
-			done[name] = true
-			// A signal that arrived after the call started is newer than
-			// the answer, whatever order they reached us in.
-			if l.touched[name] <= ev.before {
-				raw, ok := ev.entries[name]
-				if !ok {
-					l.state[name] = entry{gone: r.src.from + " does not export " + name}
-				} else {
-					l.state[name] = l.decode(r.src.from, name, raw)
-				}
-			}
+		if l.touched[name] > ev.before {
+			continue
 		}
-		if en, ok := l.state[name]; ok && l.touched[name] <= ev.before {
-			l.deliver(r, en, false, ev.before)
+		if _, ok := ev.entries[name]; !ok {
+			l.state[name] = entry{}
 		}
+		l.deliver(r, l.state[name].raw, modeResync, ev.before)
 	}
 }
 
@@ -304,17 +346,6 @@ func (l *link) fromNames() string {
 		return r.src.from
 	}
 	return l.addr.Name
-}
-
-func (l *link) decode(from, name, raw string) entry {
-	if len(raw) > maxEntryBytes {
-		return entry{gone: fmt.Sprintf("%s sent a value for %s that is too large (%d bytes)", from, name, len(raw))}
-	}
-	e, err := wshare.Decode([]byte(raw))
-	if err != nil {
-		return entry{gone: fmt.Sprintf("%s sent a value for %s that cannot be read: %v", from, name, err)}
-	}
-	return entry{exp: e}
 }
 
 func (l *link) signal(ev evSignal) {
@@ -328,20 +359,18 @@ func (l *link) signal(ev evSignal) {
 			slog.Debug("sharing: ignored a malformed change", "exporter", l.addr.Name)
 			return
 		}
-		done := map[string]bool{}
+		// Remember every name, held by a source or not: a reply to a
+		// call that started earlier must not overwrite it, and a source
+		// that joins later starts from it.
+		for name, raw := range changes {
+			l.touched[name] = l.im.seq.Add(1)
+			l.state[name] = entry{raw: raw}
+		}
 		for r := range l.regs {
 			name := r.src.remote
-			raw, ok := changes[name]
-			if !ok {
-				continue
+			if raw, ok := changes[name]; ok {
+				l.deliver(r, raw, modeChange, l.touched[name])
 			}
-			if !done[name] {
-				done[name] = true
-				seq := l.im.seq.Add(1)
-				l.touched[name] = seq
-				l.state[name] = l.decode(r.src.from, name, raw)
-			}
-			l.deliver(r, l.state[name], false, l.touched[name])
 		}
 	case SignalOccurred:
 		if len(ev.body) != 2 {
@@ -355,31 +384,49 @@ func (l *link) signal(ev evSignal) {
 		}
 		for r := range l.regs {
 			if r.src.remote == name && r.src.event {
-				l.deliver(r, l.decode(r.src.from, name, raw), true, l.im.seq.Add(1))
+				l.deliver(r, raw, modeOccurred, l.im.seq.Add(1))
 			}
 		}
 	}
 }
 
-// deliver gives one source what is known about its name. Values from
-// Exports() and ExportsChanged are snapshots (share.Update): an event fact
-// records them without counting an occurrence. Only an Occurred signal is an
-// occurrence (share.Occurrence), and only an event fact takes it. The change
-// time is passed through as the exporter gave it.
-func (l *link) deliver(r *reg, en entry, occurred bool, seq int64) {
-	if en.gone != "" {
-		r.send(plugin.Update{Gone: en.gone}, seq)
+// deliver gives one source what the exporter said about its name. Values
+// from ExportsChanged and Exports() are snapshots (share.Update): an event
+// fact takes them without counting an occurrence, if the export is an event
+// itself. A real change of a plain export counts as one occurrence of an
+// event fact, but a value read by Exports() or handed again to a new source
+// never does (modeResync). Only an Occurred signal is an occurrence
+// (share.Occurrence), and only an event fact takes it. The change time is
+// passed through as the exporter gave it.
+func (l *link) deliver(r *reg, raw string, mode int, seq int64) {
+	from, name := r.src.from, r.src.remote
+	switch {
+	case raw == "":
+		r.send(plugin.Update{Gone: from + " does not export " + name}, seq)
+		return
+	case len(raw) > maxEntryBytes:
+		r.send(plugin.Update{Gone: fmt.Sprintf("%s sent a value for %s that is too large (%d bytes)", from, name, len(raw))}, seq)
 		return
 	}
-	if !en.exp.Has {
-		r.send(plugin.Update{Gone: fmt.Sprintf("%s has no value for %s", r.src.from, r.src.remote)}, seq)
+	e, err := wshare.Decode([]byte(raw))
+	if err != nil {
+		r.send(plugin.Update{Gone: fmt.Sprintf("%s sent a value for %s that cannot be read: %v", from, name, err)}, seq)
 		return
 	}
-	if occurred {
+	if !e.Has {
+		r.send(plugin.Update{Gone: fmt.Sprintf("%s has no value for %s", from, name)}, seq)
+		return
+	}
+	switch mode {
+	case modeOccurred:
 		if r.src.event {
-			r.send(wshare.Occurrence(r.src.fact, en.exp), seq)
+			r.send(wshare.Occurrence(r.src.fact, e), seq)
 		}
-		return
+	case modeResync:
+		u := wshare.Update(r.src.fact, e)
+		u.Snapshot = true
+		r.send(u, seq)
+	default:
+		r.send(wshare.Update(r.src.fact, e), seq)
 	}
-	r.send(wshare.Update(r.src.fact, en.exp), seq)
 }

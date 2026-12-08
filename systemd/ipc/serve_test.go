@@ -104,3 +104,35 @@ func TestServeWithSharing(t *testing.T) {
 }
 
 func writeFile(p, s string) error { return os.WriteFile(p, []byte(s), 0o600) }
+
+type clashing struct{ name string }
+
+func (c clashing) Methods() map[string]any { return map[string]any{c.name: func() {}} }
+func (c clashing) Members() string         { return "" }
+
+// An extension cannot replace a method whilst serves itself.
+func TestServeRefusesAClashingExtension(t *testing.T) {
+	path, err := exec.LookPath("dbus-daemon")
+	if err != nil {
+		t.Skip("dbus-daemon is not available")
+	}
+	sock := filepath.Join(t.TempDir(), "bus")
+	cmd := exec.Command(path, "--session", "--nofork", "--print-address=1", "--address=unix:path="+sock)
+	out, _ := cmd.StdoutPipe()
+	if err := cmd.Start(); err != nil {
+		t.Skip(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	addr, err := bufio.NewReader(out).ReadString('\n')
+	if err != nil {
+		t.Skip(err)
+	}
+	hub := bus.NewHubAt(strings.TrimSpace(addr))
+	defer hub.Close()
+	for _, name := range []string{"Status", "Ensure", "Release", "Reload"} {
+		err := ipc.Serve(hub, &engine.Engine{}, nil, clashing{name})
+		if err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("%s: got %v", name, err)
+		}
+	}
+}

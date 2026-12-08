@@ -100,6 +100,9 @@ func cmdRun(args []string) error {
 		BootID:    systemd.BootID(),
 	})
 	hub.SetBatch(e.Batch)
+	// Everything the config exports is known to importers from the moment
+	// the name is claimed, if only as having no value yet.
+	exporter.Reset(e.Exports())
 	if err := e.Restore(); err != nil {
 		slog.Warn("cannot restore state; starting fresh", "error", err)
 	}
@@ -126,7 +129,7 @@ func cmdRun(args []string) error {
 		}
 		watched = comp.Config.Files
 		watchFiles(watched)
-		if !e.Do(func() { e.Reload(comp) }) {
+		if !e.Do(func() { e.Reload(comp); exporter.Reset(e.Exports()) }) {
 			// The engine stopped; the process is shutting down.
 			return nil, errors.New("whilst is stopping")
 		}
