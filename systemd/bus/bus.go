@@ -1,5 +1,6 @@
 // Package bus shares one connection per message bus between everything in
-// whilst, and fans incoming signals out to subscribers by match rule.
+// an application (whilst, or another that uses package source), and fans
+// incoming signals out to subscribers by match rule.
 package bus
 
 import (

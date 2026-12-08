@@ -1,5 +1,27 @@
 // Package source reads fact values from D-Bus, systemd, commands and files,
 // and re-reads them when their triggers fire.
+//
+// It is whilst's, and any other application that embeds the whilst engine
+// can use it too: Register adds the dbus, dbus_signal, unit, command and
+// file fact kinds to a config registry, beside the application's own, and
+// Factory builds their sources. The sources share one bus.Hub, which the
+// application creates, closes, and (to evaluate what one signal changes in
+// a single pass) ties to the engine with Hub.SetBatch:
+//
+//	hub := bus.NewHub()
+//	defer hub.Close()
+//	reg := config.NewRegistry()
+//	source.Register(reg)
+//	reg.AddFactKind(config.FactKind{Name: "psi", ...}) // the application's own
+//	...
+//	own := source.Factory(hub)
+//	e := engine.New(comp, engine.Deps{NewSource: func(f *config.Fact) (plugin.Source, error) {
+//		if f.Kind == "psi" {
+//			return newPSI(f)
+//		}
+//		return own(f)
+//	}, ...})
+//	hub.SetBatch(e.Batch)
 package source
 
 import (
@@ -46,6 +68,13 @@ func New(f *config.Fact, hub *bus.Hub) (Source, error) {
 		return nil, nil
 	}
 	return &triggered{fact: f.Name, spec: spec, hub: hub, r: inner}, nil
+}
+
+// Factory returns a source factory for the engine (engine.Deps.NewSource)
+// that builds the sources of this package's kinds, read through hub. For
+// facts of other kinds it returns no source and no error.
+func Factory(hub *bus.Hub) func(*config.Fact) (plugin.Source, error) {
+	return func(f *config.Fact) (plugin.Source, error) { return New(f, hub) }
 }
 
 // startErr marks errors that retrying cannot fix as permanent.

@@ -50,7 +50,7 @@ func OfflineOutputs() []plugin.Output {
 
 // NewSource returns the engine's source factory for facts read through hub.
 func NewSource(hub *bus.Hub) func(*config.Fact) (plugin.Source, error) {
-	return func(f *config.Fact) (plugin.Source, error) { return source.New(f, hub) }
+	return source.Factory(hub)
 }
 
 // NewRunner starts the action runner; it stops when ctx is cancelled.
