@@ -5,6 +5,7 @@ package bus
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -289,13 +290,54 @@ func (c *conn) trackOwner(name string) {
 	// call updates the entry, and the (older) answer is then dropped.
 	c.owners[name] = unknownOwner
 	c.mu.Unlock()
+	owner, err := c.lookupOwner(name)
+	if err != nil {
+		// Not "nobody owns it": keep the name unknown, and ask again in
+		// the background. Recording no owner would hide the owner's
+		// signals until it changed hands.
+		go c.retryOwner(name)
+		return
+	}
+	c.settleOwner(name, owner)
+}
+
+func (c *conn) lookupOwner(name string) (string, error) {
 	var owner string
-	_ = busCall(c.c, "org.freedesktop.DBus.GetNameOwner", name).Store(&owner)
+	err := busCall(c.c, "org.freedesktop.DBus.GetNameOwner", name).Store(&owner)
+	var de dbus.Error
+	if errors.As(err, &de) && de.Name == "org.freedesktop.DBus.Error.NameHasNoOwner" {
+		return "", nil
+	}
+	return owner, err
+}
+
+// settleOwner records an answer, unless a NameOwnerChanged arrived first.
+func (c *conn) settleOwner(name, owner string) {
 	c.mu.Lock()
 	if c.owners[name] == unknownOwner {
 		c.owners[name] = owner
 	}
 	c.mu.Unlock()
+}
+
+func (c *conn) retryOwner(name string) {
+	for failures := 0; ; failures++ {
+		select {
+		case <-time.After(time.Second << min(failures, 5)):
+		case <-c.c.Context().Done():
+			return
+		}
+		c.mu.Lock()
+		unknown := c.owners[name] == unknownOwner
+		c.mu.Unlock()
+		if !unknown {
+			return // answered by a change, or no longer tracked
+		}
+		if owner, err := c.lookupOwner(name); err == nil {
+			c.settleOwner(name, owner)
+			return
+		}
+	}
 }
 
 // Close closes every connection.

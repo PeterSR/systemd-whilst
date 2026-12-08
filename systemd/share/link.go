@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,6 +14,7 @@ import (
 	"github.com/PeterSR/systemd-whilst/systemd/bus"
 	"github.com/PeterSR/whilst/plugin"
 	wshare "github.com/PeterSR/whilst/share"
+	"github.com/PeterSR/whilst/value"
 )
 
 // entry is what is known about one exported name: its JSON as the exporter
@@ -76,7 +76,8 @@ type link struct {
 	queue []any
 	wake  chan struct{}
 
-	running atomic.Bool // the exporter has an owner; for Describe
+	running   atomic.Bool // the exporter has an owner; for Describe
+	ownerSeen atomic.Bool // a change of owner arrived, so the first lookup is moot
 
 	// Worker state.
 	regs        map[*reg]struct{}
@@ -110,7 +111,10 @@ func newLink(im *Importer, a Address) (*link, error) {
 		return nil, err
 	}
 	l.undo = append(l.undo, undoSig)
-	undoOwner, err := im.hub.WatchOwner(b, a.Name, func(owner string) { l.push(evOwner{owner: owner}) })
+	undoOwner, err := im.hub.WatchOwner(b, a.Name, func(owner string) {
+		l.ownerSeen.Store(true)
+		l.push(evOwner{owner: owner})
+	})
 	if err != nil {
 		undoSig()
 		cancel()
@@ -148,18 +152,52 @@ func (l *link) onSignal(sig *dbus.Signal) {
 }
 
 // lookupOwner asks who has the name now, in case it was already running.
+// Only an answer that nobody owns the name means "not running"; any other
+// failure is asked again, with a growing delay, until it is answered or the
+// link stops.
 func (l *link) lookupOwner() {
-	c, err := l.im.hub.Conn(l.addr.busName())
-	if err != nil {
+	for failures := 0; ; failures++ {
+		if l.ctx.Err() != nil || l.ownerSeen.Load() {
+			return // stopped, or a change already told us
+		}
+		owner, err := l.im.getOwner(l.ctx, l.addr)
+		switch {
+		case err == nil:
+		case isNoOwner(err):
+			owner = ""
+		default:
+			slog.Debug("sharing: cannot look up the owner", "exporter", l.addr.Name, "error", err)
+			select {
+			case <-time.After(l.im.retryBase << min(failures, 5)):
+				continue
+			case <-l.ctx.Done():
+				return
+			}
+		}
+		l.push(evOwner{owner: owner, initial: true})
 		return
 	}
-	ctx, cancel := context.WithTimeout(l.ctx, bus.CallTimeout)
+}
+
+func isNoOwner(err error) bool {
+	var de dbus.Error
+	return errors.As(err, &de) && de.Name == "org.freedesktop.DBus.Error.NameHasNoOwner"
+}
+
+// getOwner asks the bus who owns the exporter's name.
+func (im *Importer) getOwner(ctx context.Context, a Address) (string, error) {
+	if im.lookup != nil {
+		return im.lookup(ctx, a)
+	}
+	c, err := im.hub.Conn(a.busName())
+	if err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(ctx, bus.CallTimeout)
 	defer cancel()
 	var owner string
-	if err := c.BusObject().CallWithContext(ctx, "org.freedesktop.DBus.GetNameOwner", 0, l.addr.Name).Store(&owner); err != nil {
-		owner = ""
-	}
-	l.push(evOwner{owner: owner, initial: true})
+	err = c.BusObject().CallWithContext(ctx, "org.freedesktop.DBus.GetNameOwner", 0, a.Name).Store(&owner)
+	return owner, err
 }
 
 func (l *link) run() {
@@ -410,18 +448,21 @@ func (l *link) signal(ev evSignal) {
 // changeMode says whether an entry of ExportsChanged is a real change: the
 // link held a value for the name from this owner, and the new one differs
 // from it. A name that was absent, had no value, or only changed its change
-// time or its provisional mark is a snapshot, as is anything that does not
-// decode (it is reported as gone anyway).
+// time or its provisional mark is a snapshot, as is a guess replaced by its
+// first real reading and anything that does not decode (it is reported as
+// gone anyway). Values compare as the engine compares them, so 80 and 80.0
+// are equal.
 func changeMode(oldRaw, newRaw string) int {
 	if oldRaw == "" || len(oldRaw) > maxEntryBytes || len(newRaw) > maxEntryBytes {
 		return modeResync
 	}
 	old, err := wshare.Decode([]byte(oldRaw))
-	if err != nil || !old.Has {
+	if err != nil || !old.Has || old.Provisional {
+		// A guess replaced by its first real reading is no change.
 		return modeResync
 	}
 	cur, err := wshare.Decode([]byte(newRaw))
-	if err != nil || !cur.Has || reflect.DeepEqual(old.Value, cur.Value) {
+	if err != nil || !cur.Has || value.Equal(value.Normalize(old.Value), value.Normalize(cur.Value)) {
 		return modeResync
 	}
 	return modeChange

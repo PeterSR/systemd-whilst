@@ -66,6 +66,10 @@ type Importer struct {
 	seq atomic.Int64
 
 	grace time.Duration // how long a link outlives its last source
+	// retryBase is the first delay before a failed owner lookup is asked
+	// again; lookup replaces the bus call, for tests.
+	retryBase time.Duration
+	lookup    func(ctx context.Context, a Address) (string, error)
 
 	mu    sync.Mutex
 	links map[Address]*link
@@ -79,7 +83,7 @@ func NewImporter(hub *bus.Hub, addrs map[string]Address) *Importer {
 	for k, v := range addrs {
 		m[k] = v
 	}
-	im := &Importer{hub: hub, addrs: m, links: map[Address]*link{}, grace: defaultLinkGrace}
+	im := &Importer{hub: hub, addrs: m, links: map[Address]*link{}, grace: defaultLinkGrace, retryBase: time.Second}
 	// Sequence 0 means "unordered" to the engine, so the first call's
 	// reply must not carry it.
 	im.seq.Store(1)

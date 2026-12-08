@@ -162,7 +162,10 @@ func TestRegressOnlyRealChangesCount(t *testing.T) {
 	if u := change(eventEntry(t, true, int64(1), ts.Add(time.Hour), true)); !u.Snapshot {
 		t.Fatalf("a guess mark counted: %+v", u)
 	}
-	// A real change counts.
+	// The guess is confirmed, and then a real change counts.
+	if u := change(eventEntry(t, true, int64(1), ts.Add(time.Hour), false)); !u.Snapshot {
+		t.Fatalf("a confirmed guess counted: %+v", u)
+	}
 	if u := change(eventEntry(t, true, int64(2), ts, false)); u.Snapshot || u.Value != int64(2) {
 		t.Fatalf("a real change did not count: %+v", u)
 	}

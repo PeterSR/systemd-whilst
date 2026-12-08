@@ -22,6 +22,8 @@
 //	x := share.NewExporter(conn, path, iface)
 //	defer x.Close()
 //	e := engine.New(comp, engine.Deps{OnExport: x.OnExport, OnOccurrence: x.OnOccurrence, ...})
+//	e.Restore() // if the state persists
+//	x.Reset(e.Exports()) // before the name is claimed, and after each reload (in e.Do)
 //	err := x.Serve() // or put x.Methods() in your own method table, see ipc.Serve
 //	// then claim your bus name
 //
@@ -39,6 +41,7 @@ package share
 import (
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"sync"
 
@@ -106,6 +109,9 @@ type Exporter struct {
 	// change for any other name is dropped, so a name a reload removed
 	// cannot come back from something still queued.
 	names map[string]bool
+	// inflight is the names of the change being sent: they may be known to
+	// importers before they are in published.
+	inflight map[string]bool
 }
 
 type item struct {
@@ -253,20 +259,29 @@ func (x *Exporter) send(it item) {
 			out[name] = encodeEntry(c)
 		}
 	}
+	if len(out) > 0 {
+		x.inflight = make(map[string]bool, len(out))
+		for name := range out {
+			x.inflight[name] = true
+		}
+	}
 	x.smu.Unlock()
 	if len(out) == 0 {
 		return
 	}
-	if err := x.conn.Emit(x.path, x.iface+"."+SignalChanged, out); err != nil {
+	err := x.conn.Emit(x.path, x.iface+"."+SignalChanged, out)
+	if err != nil {
 		slog.Debug("sharing: cannot send a change", "error", err)
-		return
 	}
 	// Exports() answers from published, so it only takes what was sent. A
 	// name a reload removed meanwhile stays removed.
 	x.smu.Lock()
-	for name, s := range out {
-		if x.names == nil || x.names[name] {
-			x.published[name] = s
+	x.inflight = nil
+	if err == nil {
+		for name, s := range out {
+			if x.names == nil || x.names[name] {
+				x.published[name] = s
+			}
 		}
 	}
 	x.smu.Unlock()
@@ -291,6 +306,14 @@ func (x *Exporter) Reset(exports []engine.Exported) {
 		if !names[name] {
 			delete(x.published, name)
 			removed = append(removed, name)
+		}
+	}
+	// A name being sent right now may already be known to importers.
+	for name := range x.inflight {
+		if !names[name] {
+			if _, listed := x.published[name]; !listed && !slices.Contains(removed, name) {
+				removed = append(removed, name)
+			}
 		}
 	}
 	var added []engine.Exported
@@ -333,7 +356,8 @@ func encodeEntry(e engine.Exported) string {
 }
 
 // Snapshot returns what Exports answers: the JSON of every export, by name,
-// as of the changes sent so far.
+// as of the changes sent so far. It waits for a bus write in progress, so do
+// not call it on the engine goroutine.
 func (x *Exporter) Snapshot() map[string]string {
 	x.emu.Lock()
 	defer x.emu.Unlock()
