@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -63,6 +64,9 @@ func TestOwnerLookupFailureIsRetried(t *testing.T) {
 	c.retryBase = 20 * time.Millisecond
 	var calls atomic.Int32
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	open := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(open) // a failing test must not leave the lookup blocked
 	c.lookup = func(n string) (string, error) {
 		if calls.Add(1) <= 2 {
 			return "", errors.New("the bus is busy")
@@ -99,7 +103,7 @@ func TestOwnerLookupFailureIsRetried(t *testing.T) {
 		t.Fatalf("owner = %q, want unknown", state)
 	}
 	// Let the retry through; the owner is then known and signals resume.
-	close(release)
+	open()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		c.mu.Lock()
