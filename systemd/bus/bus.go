@@ -82,6 +82,10 @@ type conn struct {
 	owners map[string]string // well-known name -> unique name
 	// ownerSubs are notified when a well-known name changes owner.
 	ownerSubs map[int]ownerSub
+	// lookup and retryBase are seams for tests; nil and zero mean
+	// lookupOwner and one second.
+	lookup    func(name string) (string, error)
+	retryBase time.Duration
 }
 
 type sub struct {
@@ -290,7 +294,7 @@ func (c *conn) trackOwner(name string) {
 	// call updates the entry, and the (older) answer is then dropped.
 	c.owners[name] = unknownOwner
 	c.mu.Unlock()
-	owner, err := c.lookupOwner(name)
+	owner, err := c.findOwner(name)
 	if err != nil {
 		// Not "nobody owns it": keep the name unknown, and ask again in
 		// the background. Recording no owner would hide the owner's
@@ -299,6 +303,13 @@ func (c *conn) trackOwner(name string) {
 		return
 	}
 	c.settleOwner(name, owner)
+}
+
+func (c *conn) findOwner(name string) (string, error) {
+	if c.lookup != nil {
+		return c.lookup(name)
+	}
+	return c.lookupOwner(name)
 }
 
 func (c *conn) lookupOwner(name string) (string, error) {
@@ -321,9 +332,13 @@ func (c *conn) settleOwner(name, owner string) {
 }
 
 func (c *conn) retryOwner(name string) {
+	base := c.retryBase
+	if base == 0 {
+		base = time.Second
+	}
 	for failures := 0; ; failures++ {
 		select {
-		case <-time.After(time.Second << min(failures, 5)):
+		case <-time.After(base << min(failures, 5)):
 		case <-c.c.Context().Done():
 			return
 		}
@@ -333,7 +348,7 @@ func (c *conn) retryOwner(name string) {
 		if !unknown {
 			return // answered by a change, or no longer tracked
 		}
-		if owner, err := c.lookupOwner(name); err == nil {
+		if owner, err := c.findOwner(name); err == nil {
 			c.settleOwner(name, owner)
 			return
 		}

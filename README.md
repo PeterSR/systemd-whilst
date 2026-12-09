@@ -362,7 +362,7 @@ State lets `since()` and rule state survive a restart of whilst, so enter action
 
 ## Sharing facts with other applications
 
-An engine can publish facts and rule match states for others to read, over the session bus. In the exporting config, list what to share:
+An engine can publish facts and rule match states for others to read. Both the session bus and the system bus are supported and tested: whilst itself exports on the session bus, and another application can serve its exports on either (`share.Address.Bus` is `session`, the default, or `system`). In the exporting config, list what to share:
 
 ```toml
 export = ["on_battery", "rule:presenting"]

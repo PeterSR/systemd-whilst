@@ -477,6 +477,7 @@ type node struct {
 	feed *feeder
 	x    *Exporter
 	hub  *bus.Hub
+	bus  string
 }
 
 func startNode(t *testing.T, hub *bus.Hub, toml string, importer *Importer) *node {
@@ -486,6 +487,12 @@ func startNode(t *testing.T, hub *bus.Hub, toml string, importer *Importer) *nod
 
 // startNodeWithState is startNode with a state file to restore from.
 func startNodeWithState(t *testing.T, hub *bus.Hub, toml string, importer *Importer, statePath string) *node {
+	t.Helper()
+	return startNodeOn(t, hub, bus.Session, toml, importer, statePath)
+}
+
+// startNodeOn is startNodeWithState on the named bus of the hub.
+func startNodeOn(t *testing.T, hub *bus.Hub, busName, toml string, importer *Importer, statePath string) *node {
 	t.Helper()
 	reg := config.NewRegistry()
 	reg.AddFactKind(config.FactKind{Name: "feed", Parse: func(any, map[string]any) (config.FactSpec, error) { return feedSpec{}, nil }})
@@ -501,11 +508,11 @@ func startNodeWithState(t *testing.T, hub *bus.Hub, toml string, importer *Impor
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn, err := hub.Conn(bus.Session)
+	conn, err := hub.Conn(busName)
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := &node{feed: &feeder{emits: map[string]func(plugin.Update){}}, hub: hub}
+	n := &node{feed: &feeder{emits: map[string]func(plugin.Update){}}, hub: hub, bus: busName}
 	n.x = NewExporter(conn, testPath, testIface)
 	n.e = engine.New(comp, engine.Deps{
 		OnExport: n.x.OnExport, OnOccurrence: n.x.OnOccurrence,
@@ -543,7 +550,7 @@ func startNodeWithState(t *testing.T, hub *bus.Hub, toml string, importer *Impor
 
 func (n *node) claim(t *testing.T) {
 	t.Helper()
-	c, _ := n.hub.Conn(bus.Session)
+	c, _ := n.hub.Conn(n.bus)
 	if r, err := c.RequestName(testName, dbus.NameFlagDoNotQueue); err != nil || r != dbus.RequestNameReplyPrimaryOwner {
 		t.Fatalf("cannot take the name: %v %v", r, err)
 	}
