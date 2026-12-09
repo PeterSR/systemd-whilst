@@ -3,7 +3,7 @@ module github.com/PeterSR/systemd-whilst
 go 1.25
 
 require (
-	github.com/PeterSR/whilst v0.2.0
+	github.com/PeterSR/whilst v0.3.0
 	github.com/godbus/dbus/v5 v5.2.4
 	golang.org/x/sys v0.27.0
 )
@@ -19,5 +19,3 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20240826202546-f6391c0de4c7 // indirect
 	google.golang.org/protobuf v1.36.10 // indirect
 )
-
-replace github.com/PeterSR/whilst => ../whilst
