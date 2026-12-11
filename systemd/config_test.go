@@ -291,7 +291,7 @@ exit  = [{ command = "true", timeout = "5s" }]
 func TestAppWordedErrors(t *testing.T) {
 	for _, c := range []struct{ src, want string }{
 		{"[[rule]]\nwhile = \"true\"\nenter = [\"x\"]\n", `(inline): rule 1: enter: each action must be a table, like { notify = "..." }`},
-		{"[[rule]]\nname = \"ensure:x\"\nwhile = \"true\"\n", "rule ensure:x: names starting with ensure: are reserved for `whilst ensure`"},
+		{"[[rule]]\nname = \"ensure:x\"\nwhile = \"true\"\n", "(inline): rule ensure:x: names starting with ensure: are reserved for `whilst ensure`"},
 	} {
 		_, err := config.Parse(c.src, systemd.Registry())
 		if err == nil || err.Error() != c.want {
