@@ -20,4 +20,4 @@ require (
 	google.golang.org/protobuf v1.36.10 // indirect
 )
 
-replace github.com/PeterSR/whilst => ../whilst-m4base
+replace github.com/PeterSR/whilst => ../whilst-events
