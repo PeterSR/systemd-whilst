@@ -11,7 +11,9 @@ import (
 	"github.com/godbus/dbus/v5/introspect"
 
 	"github.com/PeterSR/systemd-whilst/systemd/bus"
+	"github.com/PeterSR/systemd-whilst/systemd/eventsvc"
 	"github.com/PeterSR/whilst/engine"
+	"github.com/PeterSR/whilst/eventlog"
 )
 
 // Bus name, object path and interface of the running engine.
@@ -187,6 +189,15 @@ func Dial() (*Client, error) {
 	return &Client{c: c, obj: c.Object(Name, Path)}, nil
 }
 
+// DialAt is Dial for the bus at addr, such as a private bus for tests.
+func DialAt(addr string) (*Client, error) {
+	c, err := dbus.Connect(addr)
+	if err != nil {
+		return nil, fmt.Errorf("connect to bus: %w", err)
+	}
+	return &Client{c: c, obj: c.Object(Name, Path)}, nil
+}
+
 func (cl *Client) call(method string, args ...any) *dbus.Call {
 	call := cl.obj.Call(Iface+"."+method, 0, args...)
 	if e, ok := call.Err.(dbus.Error); ok {
@@ -279,6 +290,84 @@ func (cl *Client) Reload() (string, error) {
 	var msg string
 	err := cl.call("Reload").Store(&msg)
 	return msg, err
+}
+
+// Events reads the event log (see package eventlog for the meaning of since,
+// the reply's Next, Gap and More). filter is a JSON list of selectors, or ""
+// for all; limit 0 means the daemon's default.
+func (cl *Client) Events(since, filter string, limit uint32) (eventlog.Reply, error) {
+	var r eventlog.Reply
+	var raw string
+	if err := cl.call(eventsvc.MethodEvents, since, filter, limit).Store(&raw); err != nil {
+		return r, err
+	}
+	err := json.Unmarshal([]byte(raw), &r)
+	return r, err
+}
+
+// Levels reads every track's state and the log cursor they agree with.
+func (cl *Client) Levels() (eventsvc.LevelsReply, error) {
+	var r eventsvc.LevelsReply
+	var raw string
+	if err := cl.call(eventsvc.MethodLevels).Store(&raw); err != nil {
+		return r, err
+	}
+	err := json.Unmarshal([]byte(raw), &r)
+	return r, err
+}
+
+// Doorbell is the Logged signal: the run and sequence number of the newest
+// logged event.
+type Doorbell struct {
+	Run string
+	Seq uint64
+}
+
+// WatchLogged subscribes to the Logged doorbell. Subscribe before the first
+// Levels or Events call, so no doorbell falls between them. The channel holds
+// at most one doorbell, the newest: one that is not read yet is replaced, so
+// a slow reader never stalls the connection and never misses that something
+// is new. It is closed when the client is closed.
+func (cl *Client) WatchLogged() (<-chan Doorbell, error) {
+	if err := cl.c.AddMatchSignal(
+		dbus.WithMatchSender(Name),
+		dbus.WithMatchObjectPath(Path),
+		dbus.WithMatchInterface(Iface),
+		dbus.WithMatchMember(eventsvc.SignalLogged),
+	); err != nil {
+		return nil, err
+	}
+	in := make(chan *dbus.Signal, 64)
+	cl.c.Signal(in)
+	out := make(chan Doorbell, 1)
+	go func() {
+		defer close(out)
+		for sig := range in {
+			if sig.Name != Iface+"."+eventsvc.SignalLogged || sig.Path != Path || len(sig.Body) != 2 {
+				continue
+			}
+			run, ok1 := sig.Body[0].(string)
+			seq, ok2 := sig.Body[1].(uint64)
+			if !ok1 || !ok2 {
+				continue
+			}
+			d := Doorbell{Run: run, Seq: seq}
+			for {
+				select {
+				case out <- d:
+				default:
+					// Replace the unread one.
+					select {
+					case <-out:
+					default:
+					}
+					continue
+				}
+				break
+			}
+		}
+	}()
+	return out, nil
 }
 
 // Close closes the connection.
