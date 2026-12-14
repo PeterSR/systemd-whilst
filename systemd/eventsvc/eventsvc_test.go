@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -28,6 +30,8 @@ import (
 type rig struct {
 	t      *testing.T
 	addr   string
+	daemon *exec.Cmd
+	hub    *bus.Hub
 	e      *engine.Engine
 	svc    *eventsvc.Service
 	cancel context.CancelFunc
@@ -35,6 +39,12 @@ type rig struct {
 }
 
 func privateBus(t *testing.T) string {
+	t.Helper()
+	addr, _ := privateBusCmd(t)
+	return addr
+}
+
+func privateBusCmd(t *testing.T) (string, *exec.Cmd) {
 	t.Helper()
 	path, err := exec.LookPath("dbus-daemon")
 	if err != nil {
@@ -51,14 +61,31 @@ func privateBus(t *testing.T) string {
 	if err != nil {
 		t.Skip(err)
 	}
-	return strings.TrimSpace(addr)
+	return strings.TrimSpace(addr), cmd
 }
 
 const cfgText = "[fact.x]\nstate = true\ninitial = 0\n[fact.y]\nstate = true\ninitial = 0\n"
 
-func newRig(t *testing.T, ring int) *rig {
+func newRig(t *testing.T, ring int) *rig { return newRigCfg(t, ring, cfgText) }
+
+func newRigCfg(t *testing.T, ring int, cfgText string) *rig {
+	return newRigOut(t, ring, cfgText, nil)
+}
+
+// fakeOutput is an output that holds nothing: a temporary rule needs one.
+type fakeOutput struct{}
+
+func (fakeOutput) Name() string                  { return "fake" }
+func (fakeOutput) Parse(raw any) (any, error)    { return raw, nil }
+func (fakeOutput) Reconcile([]plugin.Want) error { return nil }
+func (fakeOutput) Status() []plugin.Item         { return nil }
+func (fakeOutput) Save() json.RawMessage         { return nil }
+func (fakeOutput) Load(json.RawMessage) error    { return nil }
+func (fakeOutput) Close()                        {}
+
+func newRigOut(t *testing.T, ring int, cfgText string, outputs []plugin.Output) *rig {
 	t.Helper()
-	addr := privateBus(t)
+	addr, daemon := privateBusCmd(t)
 	hub := bus.NewHubAt(addr)
 	t.Cleanup(hub.Close)
 	conn, err := hub.Conn(bus.Session)
@@ -73,15 +100,15 @@ func newRig(t *testing.T, ring int) *rig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	comp, err := engine.Compile(cfg, nil)
+	comp, err := engine.Compile(cfg, outputs)
 	if err != nil {
 		t.Fatal(err)
 	}
 	svc := eventsvc.New(conn, ipc.Path, ipc.Iface, ring)
-	e := engine.New(comp, engine.Deps{OnEvent: svc.OnEvent})
+	e := engine.New(comp, engine.Deps{OnEvent: svc.OnEvent, Outputs: outputs})
 	svc.Bind(e)
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &rig{t: t, addr: addr, e: e, svc: svc, cancel: cancel, done: make(chan struct{})}
+	r := &rig{t: t, addr: addr, daemon: daemon, hub: hub, e: e, svc: svc, cancel: cancel, done: make(chan struct{})}
 	go func() { defer close(r.done); _ = e.Run(ctx) }()
 	if err := ipc.Serve(hub, e, nil, svc); err != nil {
 		t.Fatal(err)
@@ -147,9 +174,7 @@ func waitSeq(t *testing.T, ch <-chan ipc.Doorbell, want uint64) ipc.Doorbell {
 
 func TestIntrospection(t *testing.T) {
 	r := newRig(t, 0)
-	cl := r.client()
-	_ = cl
-	conn, _ := dialRaw(t, r.addr)
+	conn := dialRaw(t, r.addr)
 	var xml string
 	if err := conn.Object(ipc.Name, ipc.Path).Call("org.freedesktop.DBus.Introspectable.Introspect", 0).Store(&xml); err != nil {
 		t.Fatal(err)
@@ -266,47 +291,73 @@ func TestSubscribeThenReadMissesNothing(t *testing.T) {
 }
 
 // A burst collapses into few doorbells; Events still returns every event.
+// The burst is one projection: many facts change in one Do with Apply only,
+// and the engine reports one event each in a row on its goroutine.
 func TestBurstCollapses(t *testing.T) {
-	r := newRig(t, 0)
+	const n = 200
+	var cfg strings.Builder
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&cfg, "[fact.f%03d]\nstate = true\ninitial = 0\n", i)
+	}
+	r := newRigCfg(t, 0, cfg.String())
 	cl := r.client()
 	bells, err := cl.WatchLogged()
 	if err != nil {
 		t.Fatal(err)
 	}
 	lv, _ := cl.Levels()
-	const n = 300
 	if !r.e.Do(func() {
-		for i := int64(1); i <= n; i++ {
-			r.e.Apply(plugin.Update{Fact: "x", Value: i}, time.Now())
-			r.e.Evaluate(time.Now())
-			r.e.Project(time.Now())
+		for i := 0; i < n; i++ {
+			r.e.Apply(plugin.Update{Fact: fmt.Sprintf("f%03d", i), Value: int64(1)}, time.Now())
 		}
 	}) {
 		t.Fatal("stopped")
 	}
+	// The engine projects after the Do, on its own goroutine: wait for the
+	// last of the events.
+	deadline := time.Now().Add(5 * time.Second)
+	for r.svc.Log().Cursor().Seq < uint64(n) && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
 	cur := r.svc.Log().Cursor()
-	waitSeq(t, bells, cur.Seq)
-	rep, err := cl.Events(lv.Cursor, `[{"kind":"fact.value","name":"x"}]`, 0)
+	rings := 0
+	last := uint64(0)
+	timeout := time.After(5 * time.Second)
+	for last < cur.Seq {
+		select {
+		case d := <-bells:
+			rings++
+			last = d.Seq
+		case <-timeout:
+			t.Fatalf("doorbells reached seq %d, want %d", last, cur.Seq)
+		}
+	}
+	rep, err := cl.Events(lv.Cursor, `[{"kind":"fact.value"}]`, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := len(valueEvents(rep.Events, "x")); got != n {
-		t.Errorf("got %d events, want %d", got, n)
+	seen := map[string]bool{}
+	for _, e := range rep.Events {
+		if e.Kind == engine.KindFactValue && e.State == "1" {
+			seen[e.Name] = true
+		}
 	}
-	// The whole burst ran on the engine goroutine without yielding, so the
-	// sender can have rung only a handful of times.
-	extra := 0
+	if len(seen) != n {
+		t.Errorf("got %d events, want %d", len(seen), n)
+	}
+	// The sender rings once per few dozen events at most (slowed by -race);
+	// a doorbell per event would be 200.
 	for {
 		select {
 		case <-bells:
-			extra++
+			rings++
 			continue
 		case <-time.After(200 * time.Millisecond):
 		}
 		break
 	}
-	if extra > 10 {
-		t.Errorf("%d doorbells after a burst of %d events", extra, n)
+	if rings > 25 {
+		t.Errorf("%d doorbells for a burst of %d events", rings, n)
 	}
 }
 
@@ -336,7 +387,6 @@ func TestFilterLimitMore(t *testing.T) {
 	}
 	all := append(valueEvents(rep.Events, "x"), valueEvents(rep2.Events, "x")...)
 	if rep2.More || !reflect.DeepEqual(all, []string{"1", "2", "3", "4", "5", "6"}) {
-		// x starts at 0 with a baseline event? Only changes are events.
 		t.Fatalf("pages: %v more=%v", all, rep2.More)
 	}
 	// A filter that matches nothing still advances next.
@@ -466,7 +516,8 @@ func TestUnreadSignals(t *testing.T) {
 	}
 }
 
-// Calls during and after shutdown answer at once.
+// Calls during and after shutdown answer at once. Levels needs the engine
+// and says "stopping"; Events reads the log and keeps answering.
 func TestCallsWhileStopping(t *testing.T) {
 	r := newRig(t, 0)
 	cl := r.client()
@@ -474,18 +525,87 @@ func TestCallsWhileStopping(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if _, err := cl.Levels(); err == nil || !strings.Contains(err.Error(), "whilst is stopping") {
+		if _, err := cl.Levels(); !errors.Is(err, ipc.ErrStopping) || !strings.Contains(err.Error(), "whilst is stopping") {
 			t.Errorf("Levels: %v", err)
 		}
 		r.svc.Close()
-		if _, err := cl.Events("", "", 0); err == nil || !strings.Contains(err.Error(), "whilst is stopping") {
-			t.Errorf("Events: %v", err)
+		if _, err := cl.Levels(); !errors.Is(err, ipc.ErrStopping) {
+			t.Errorf("Levels after Close: %v", err)
+		}
+		rep, err := cl.Events("", `[{"kind":"engine.stopping"}]`, 0)
+		if err != nil || len(rep.Events) != 1 {
+			t.Errorf("Events after Close: %+v, %v", rep, err)
+		}
+		// The other methods say the same, and a bad request is still an
+		// ordinary error.
+		if _, err := cl.Release(""); !errors.Is(err, ipc.ErrStopping) {
+			t.Errorf("Release: %v", err)
+		}
+		if _, err := cl.Events("nonsense", "", 0); err == nil || errors.Is(err, ipc.ErrStopping) {
+			t.Errorf("bad since: %v", err)
 		}
 	}()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("a call hung while stopping")
+	}
+}
+
+// The doorbell for the last events (the final projection and engine.stopping)
+// is sent even though Run returned and Close came right after, and Events
+// can read them.
+func TestFinalDoorbell(t *testing.T) {
+	for i := 0; i < 5; i++ {
+		r := newRig(t, 0)
+		cl := r.client()
+		bells, err := cl.WatchLogged()
+		if err != nil {
+			t.Fatal(err)
+		}
+		lv, err := cl.Levels()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for v := int64(1); v <= 20; v++ {
+			r.set("x", v)
+		}
+		r.stop()
+		r.svc.Close()
+		want := r.svc.Log().Cursor()
+		d := waitSeq(t, bells, want.Seq)
+		if d.Run != want.Run {
+			t.Fatalf("run %s, want %s", d.Run, want.Run)
+		}
+		rep, err := cl.Events(lv.Cursor, `[{"kind":"engine.stopping"}]`, 0)
+		if err != nil || len(rep.Events) != 1 || rep.Events[0].Seq > d.Seq {
+			t.Fatalf("stopping: %+v, %v (doorbell %d)", rep, err, d.Seq)
+		}
+	}
+}
+
+// Close does not hang when the bus does not take the doorbell: it gives up
+// after a while.
+func TestCloseBoundedOnWedgedBus(t *testing.T) {
+	defer eventsvc.SetCloseWait(200 * time.Millisecond)()
+	r := newRig(t, 0)
+	if err := r.daemon.Process.Signal(syscall.SIGSTOP); err != nil {
+		t.Skip(err)
+	}
+	t.Cleanup(func() { _ = r.daemon.Process.Signal(syscall.SIGCONT) })
+	// Ring until the sender is stuck writing to the stopped daemon.
+	for i := 0; i < 200000; i++ {
+		r.svc.OnEvent(engine.Event{Kind: engine.KindFactValue, Name: "x", State: strings.Repeat("v", 300)})
+		if i%1000 == 999 {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	done := make(chan struct{})
+	go func() { r.svc.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close hung on a wedged bus")
 	}
 }
 
@@ -520,12 +640,253 @@ func TestReloadKeepsLog(t *testing.T) {
 	}
 }
 
-func dialRaw(t *testing.T, addr string) (*dbus.Conn, error) {
+func dialRaw(t *testing.T, addr string) *dbus.Conn {
 	t.Helper()
 	c, err := dbus.Connect(addr)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { c.Close() })
-	return c, nil
+	return c
+}
+
+// levelKey identifies a track.
+type levelKey struct{ kind, name, id string }
+
+// rebuild is the rebuild rule: start from the baseline levels, apply each
+// level event up to the cursor (a removal is Detail removed=true).
+func rebuild(t *testing.T, cl *ipc.Client, base eventsvc.LevelsReply, upTo string) map[levelKey]eventlog.Level {
+	t.Helper()
+	cur, err := eventlog.ParseCursor(upTo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	from, err := eventlog.ParseCursor(base.Cursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur.Run != from.Run {
+		t.Fatalf("runs differ: %s, %s", cur.Run, from.Run)
+	}
+	out := map[levelKey]eventlog.Level{}
+	for _, l := range base.Levels {
+		out[levelKey{l.Kind, l.Name, l.ID}] = l
+	}
+	var sels []string
+	for _, k := range eventlog.LevelKinds {
+		sels = append(sels, fmt.Sprintf(`{"kind":%q}`, k))
+	}
+	next := base.Cursor
+	for {
+		rep, err := cl.Events(next, "["+strings.Join(sels, ",")+"]", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range rep.Events {
+			if e.Seq > cur.Seq {
+				return out
+			}
+			k := levelKey{e.Kind, e.Name, e.ID}
+			if e.Detail["removed"] == true {
+				delete(out, k)
+				continue
+			}
+			out[k] = eventlog.Level{Kind: e.Kind, Name: e.Name, ID: e.ID, State: e.State, Detail: e.Detail}
+		}
+		next = rep.Next
+		if !rep.More {
+			return out
+		}
+	}
+}
+
+// sameLevels compares levels with the rebuilt ones, ignoring Since (a
+// change of Detail alone keeps it, so events cannot rebuild it).
+func sameLevels(t *testing.T, what string, got []eventlog.Level, want map[levelKey]eventlog.Level) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Errorf("%s: %d levels, rebuilt %d", what, len(got), len(want))
+	}
+	for _, l := range got {
+		w, ok := want[levelKey{l.Kind, l.Name, l.ID}]
+		if !ok {
+			t.Errorf("%s: level %s %s %s missing from the rebuild", what, l.Kind, l.Name, l.ID)
+			continue
+		}
+		if l.State != w.State || !reflect.DeepEqual(l.Detail, w.Detail) {
+			t.Errorf("%s: %s %s differs:\nlevel   %q %v\nrebuilt %q %v", what, l.Kind, l.Name, l.State, l.Detail, w.State, w.Detail)
+		}
+	}
+}
+
+// Levels are capped as events are, so the levels equal what the events
+// rebuild: a long fact value and a machine with many failing transitions.
+func TestLevelsCappedLikeEvents(t *testing.T) {
+	var cfg strings.Builder
+	cfg.WriteString("[fact.s]\nstate = true\ninitial = \"\"\n[fact.code]\nstate = true\ninitial = \"abc\"\n[fact.m]\nstate_machine = [\"a\"")
+	const n = 20
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&cfg, ", \"t%02d\"", i)
+	}
+	cfg.WriteString("]\ntransitions = [\n")
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&cfg, "  { from = \"a\", to = \"t%02d\", when = \"int(code) > %d\" },\n", i, i)
+	}
+	cfg.WriteString("]\n")
+	r := newRigCfg(t, 0, cfg.String())
+	cl := r.client()
+	base, err := cl.Levels()
+	if err != nil {
+		t.Fatal(err)
+	}
+	long := strings.Repeat("é", 300) // 600 bytes
+	if !r.e.Do(func() {
+		r.e.Apply(plugin.Update{Fact: "s", Value: long}, time.Now())
+		r.e.Apply(plugin.Update{Fact: "code", Value: long}, time.Now())
+	}) {
+		t.Fatal("stopped")
+	}
+	var lv eventsvc.LevelsReply
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if lv, err = cl.Levels(); err != nil {
+			t.Fatal(err)
+		}
+		var haveS, haveErr bool
+		for _, l := range lv.Levels {
+			haveS = haveS || (l.Kind == engine.KindFactValue && l.Name == "s" && l.State != "")
+			haveErr = haveErr || (l.Kind == "machine.health" && l.State == "error")
+		}
+		if haveS && haveErr {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("levels did not change: %+v", lv.Levels)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	for _, l := range lv.Levels {
+		if len(l.State) > eventlog.MaxString {
+			t.Errorf("%s %s: state is %d bytes", l.Kind, l.Name, len(l.State))
+		}
+		if s, ok := l.Detail["error"].(string); ok && len(s) > eventlog.MaxString {
+			t.Errorf("%s %s: error is %d bytes", l.Kind, l.Name, len(s))
+		}
+		if tr, ok := l.Detail["transitions"].([]any); ok && len(tr) > eventlog.MaxEntries {
+			t.Errorf("%s %s: %d transitions", l.Kind, l.Name, len(tr))
+		}
+	}
+	sameLevels(t, "capped", lv.Levels, rebuild(t, cl, base, lv.Cursor))
+}
+
+// Levels agree with the events while a batch is open and after it ends, with
+// edges (a temporary rule, a reload) reported in between: the cursor may be
+// ahead of the levels by edges, never by a level event.
+func TestLevelsAgreeAcrossBatch(t *testing.T) {
+	r := newRigOut(t, 0, cfgText, []plugin.Output{fakeOutput{}})
+	cl := r.client()
+	base, err := cl.Levels()
+	if err != nil {
+		t.Fatal(err)
+	}
+	end := r.e.Batch()
+	ended := false
+	defer func() {
+		if !ended {
+			end()
+		}
+	}()
+	r.set("x", 7)
+	r.set("y", 8)
+	if !r.e.Do(func() {
+		if _, _, _, err := r.e.EnsureNow(engine.TempSpec{While: "x > 0", Outputs: map[string]any{"fake": "on"}}, ""); err != nil {
+			t.Error(err)
+		}
+		comp, err := engine.Compile(config.Empty("(test)"), []plugin.Output{fakeOutput{}})
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		r.e.Reload(comp)
+	}) {
+		t.Fatal("stopped")
+	}
+	during, err := cl.Levels()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameLevels(t, "batch open", during.Levels, rebuild(t, cl, base, during.Cursor))
+
+	end()
+	ended = true
+	// After the batch the engine projects: wait for the levels to move.
+	deadline := time.Now().Add(5 * time.Second)
+	var after eventsvc.LevelsReply
+	for {
+		if after, err = cl.Levels(); err != nil {
+			t.Fatal(err)
+		}
+		if after.Cursor != during.Cursor || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if after.Cursor == during.Cursor {
+		t.Fatal("the batch end changed nothing")
+	}
+	sameLevels(t, "batch ended", after.Levels, rebuild(t, cl, base, after.Cursor))
+}
+
+// Another process cannot ring the doorbell, and the watch follows whilst to
+// a new owner of the name. Cancel ends the watch.
+func TestWatchLoggedSenderAndCancel(t *testing.T) {
+	r := newRig(t, 0)
+	cl := r.client()
+	bells, cancel, err := cl.WatchLoggedCancel()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rogue := dialRaw(t, r.addr)
+	if err := rogue.Emit(ipc.Path, ipc.Iface+".Logged", "rogue", uint64(999999)); err != nil {
+		t.Fatal(err)
+	}
+	r.set("x", 1)
+	d := waitSeq(t, bells, r.svc.Log().Cursor().Seq)
+	if d.Seq >= 999999 || d.Run == "rogue" {
+		t.Fatalf("a rogue doorbell got through: %+v", d)
+	}
+	// whilst restarts: another connection takes over the name.
+	conn, err := r.hub.Conn(bus.Session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ReleaseName(ipc.Name); err != nil {
+		t.Fatal(err)
+	}
+	next := dialRaw(t, r.addr)
+	if reply, err := next.RequestName(ipc.Name, 0); err != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+		t.Fatalf("request name: %v, %v", reply, err)
+	}
+	var got ipc.Doorbell
+	timeout := time.After(5 * time.Second)
+	for got.Seq != 77 {
+		// The new owner's doorbell; the rogue stays out.
+		_ = next.Emit(ipc.Path, ipc.Iface+".Logged", "new", uint64(77))
+		select {
+		case got = <-bells:
+		case <-time.After(50 * time.Millisecond):
+		case <-timeout:
+			t.Fatal("no doorbell from the new owner")
+		}
+	}
+	cancel()
+	cancel()
+	select {
+	case _, ok := <-bells:
+		for ok {
+			_, ok = <-bells
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the channel stayed open after cancel")
+	}
 }

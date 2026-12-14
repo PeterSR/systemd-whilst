@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/godbus/dbus/v5"
 	"github.com/godbus/dbus/v5/introspect"
@@ -87,11 +88,22 @@ func Serve(hub *bus.Hub, e *engine.Engine, reload Reloader, ext ...Extension) er
 	return nil
 }
 
+// ErrStopping is what a client call returns when whilst answered that it is
+// shutting down (the D-Bus error Iface+".Stopping"). Test for it with
+// errors.Is.
+var ErrStopping = errors.New("whilst is stopping")
+
+// StoppingError is the D-Bus error name for "whilst is stopping", on iface.
+func StoppingError(iface string) string { return iface + ".Stopping" }
+
 // errStopping answers calls that arrive after the engine stopped, while the
 // process is shutting down.
-var errStopping = errors.New("whilst is stopping")
+var errStopping = ErrStopping
 
 func dbusErr(err error) *dbus.Error {
+	if errors.Is(err, ErrStopping) {
+		return dbus.NewError(StoppingError(Iface), []any{err.Error()})
+	}
 	return dbus.NewError(Iface+".Error", []any{err.Error()})
 }
 
@@ -204,6 +216,8 @@ func (cl *Client) call(method string, args ...any) *dbus.Call {
 		switch e.Name {
 		case "org.freedesktop.DBus.Error.ServiceUnknown", "org.freedesktop.DBus.Error.NameHasNoOwner":
 			call.Err = fmt.Errorf("whilst is not running (start it with `systemctl --user start whilst` or `whilst run`)")
+		case StoppingError(Iface):
+			call.Err = ErrStopping
 		case Iface + ".Error":
 			if len(e.Body) > 0 {
 				call.Err = fmt.Errorf("%v", e.Body[0])
@@ -323,35 +337,90 @@ type Doorbell struct {
 	Seq uint64
 }
 
-// WatchLogged subscribes to the Logged doorbell. Subscribe before the first
-// Levels or Events call, so no doorbell falls between them. The channel holds
-// at most one doorbell, the newest: one that is not read yet is replaced, so
-// a slow reader never stalls the connection and never misses that something
-// is new. It is closed when the client is closed.
+// WatchLogged is WatchLoggedCancel for a watch that lives until the client is
+// closed.
 func (cl *Client) WatchLogged() (<-chan Doorbell, error) {
-	if err := cl.c.AddMatchSignal(
+	ch, _, err := cl.WatchLoggedCancel()
+	return ch, err
+}
+
+// WatchLoggedCancel subscribes to the Logged doorbell. Subscribe before the
+// first Levels or Events call, so no doorbell falls between them. The channel
+// holds at most one doorbell, the newest: one that is not read yet is
+// replaced, so a slow reader never stalls the connection and never misses
+// that something is new. Only signals from the current owner of the whilst
+// bus name are accepted, so another process cannot ring a false doorbell; the
+// owner is followed across restarts of whilst. The channel is closed when the
+// client is closed or cancel is called; cancel removes the subscription and
+// may be called more than once.
+func (cl *Client) WatchLoggedCancel() (<-chan Doorbell, func(), error) {
+	matches := [][]dbus.MatchOption{{
 		dbus.WithMatchSender(Name),
 		dbus.WithMatchObjectPath(Path),
 		dbus.WithMatchInterface(Iface),
 		dbus.WithMatchMember(eventsvc.SignalLogged),
-	); err != nil {
-		return nil, err
+	}, {
+		dbus.WithMatchSender("org.freedesktop.DBus"),
+		dbus.WithMatchInterface("org.freedesktop.DBus"),
+		dbus.WithMatchMember("NameOwnerChanged"),
+		dbus.WithMatchArg(0, Name),
+	}}
+	var added int
+	remove := func() {
+		for _, m := range matches[:added] {
+			_ = cl.c.RemoveMatchSignal(m...)
+		}
+	}
+	for _, m := range matches {
+		if err := cl.c.AddMatchSignal(m...); err != nil {
+			remove()
+			return nil, nil, err
+		}
+		added++
 	}
 	in := make(chan *dbus.Signal, 64)
 	cl.c.Signal(in)
+	// Match first, then ask: an owner change after the match is queued in
+	// in and applied after this answer.
+	var owner string
+	if err := cl.c.BusObject().Call("org.freedesktop.DBus.GetNameOwner", 0, Name).Store(&owner); err != nil {
+		owner = "" // not running yet: the first change tells
+	}
 	out := make(chan Doorbell, 1)
+	stop := make(chan struct{})
+	var once sync.Once
+	cancel := func() {
+		once.Do(func() {
+			cl.c.RemoveSignal(in)
+			remove()
+			close(stop)
+		})
+	}
 	go func() {
 		defer close(out)
-		for sig := range in {
-			if sig.Name != Iface+"."+eventsvc.SignalLogged || sig.Path != Path || len(sig.Body) != 2 {
+		for {
+			var sig *dbus.Signal
+			var ok bool
+			select {
+			case sig, ok = <-in:
+				if !ok {
+					return
+				}
+			case <-stop:
+				return
+			}
+			if sig.Name == "org.freedesktop.DBus.NameOwnerChanged" {
+				if len(sig.Body) == 3 {
+					if n, _ := sig.Body[0].(string); n == Name {
+						owner, _ = sig.Body[2].(string)
+					}
+				}
 				continue
 			}
-			run, ok1 := sig.Body[0].(string)
-			seq, ok2 := sig.Body[1].(uint64)
-			if !ok1 || !ok2 {
+			d, ok := doorbellFrom(sig, owner)
+			if !ok {
 				continue
 			}
-			d := Doorbell{Run: run, Seq: seq}
 			for {
 				select {
 				case out <- d:
@@ -367,7 +436,24 @@ func (cl *Client) WatchLogged() (<-chan Doorbell, error) {
 			}
 		}
 	}()
-	return out, nil
+	return out, cancel, nil
+}
+
+// doorbellFrom reads a Logged signal, if sig is one and was sent by owner (a
+// unique bus name; empty means nobody owns the name, so nothing is accepted).
+func doorbellFrom(sig *dbus.Signal, owner string) (Doorbell, bool) {
+	if owner == "" || sig.Sender != owner {
+		return Doorbell{}, false
+	}
+	if sig.Name != Iface+"."+eventsvc.SignalLogged || sig.Path != Path || len(sig.Body) != 2 {
+		return Doorbell{}, false
+	}
+	run, ok1 := sig.Body[0].(string)
+	seq, ok2 := sig.Body[1].(uint64)
+	if !ok1 || !ok2 {
+		return Doorbell{}, false
+	}
+	return Doorbell{Run: run, Seq: seq}, true
 }
 
 // Close closes the connection.
