@@ -17,6 +17,7 @@ import (
 
 	"github.com/PeterSR/systemd-whilst/systemd"
 	"github.com/PeterSR/systemd-whilst/systemd/bus"
+	"github.com/PeterSR/systemd-whilst/systemd/eventsvc"
 	"github.com/PeterSR/systemd-whilst/systemd/ipc"
 	"github.com/PeterSR/systemd-whilst/systemd/share"
 	"github.com/PeterSR/systemd-whilst/systemd/watch"
@@ -90,7 +91,10 @@ func cmdRun(args []string) error {
 	}
 	exporter := share.NewExporter(sessionConn, ipc.Path, ipc.Iface)
 	defer exporter.Close()
+	events := eventsvc.New(sessionConn, ipc.Path, ipc.Iface, 0)
+	defer events.Close()
 	e := engine.New(comp, engine.Deps{
+		OnEvent:  events.OnEvent,
 		OnExport: exporter.OnExport, OnOccurrence: exporter.OnOccurrence,
 		Lifetimes: systemd.Lifetimes{Hub: hub},
 		NewSource: systemd.NewSource(hub),
@@ -99,6 +103,7 @@ func cmdRun(args []string) error {
 		StatePath: systemd.StatePath(),
 		BootID:    systemd.BootID(),
 	})
+	events.Bind(e)
 	hub.SetBatch(e.Batch)
 	if err := e.Restore(); err != nil {
 		slog.Warn("cannot restore state; starting fresh", "error", err)
@@ -133,7 +138,7 @@ func cmdRun(args []string) error {
 		watchFiles(watched)
 		if !e.Do(func() { e.Reload(comp); exporter.Reset(e.Exports()) }) {
 			// The engine stopped; the process is shutting down.
-			return nil, errors.New("whilst is stopping")
+			return nil, ipc.ErrStopping
 		}
 		return comp, nil
 	}
@@ -146,7 +151,7 @@ func cmdRun(args []string) error {
 		}
 	}
 
-	if err := ipc.Serve(hub, e, func() (*engine.Compiled, error) { return reload("whilst reload", true) }, exporter); err != nil {
+	if err := ipc.Serve(hub, e, func() (*engine.Compiled, error) { return reload("whilst reload", true) }, exporter, events); err != nil {
 		return err
 	}
 

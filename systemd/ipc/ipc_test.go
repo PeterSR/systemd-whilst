@@ -40,7 +40,7 @@ func errText(err *dbus.Error) string {
 	if err == nil {
 		return "(no error)"
 	}
-	if err.Name != Iface+".Error" || len(err.Body) != 1 {
+	if (err.Name != Iface+".Error" && err.Name != StoppingError(Iface)) || len(err.Body) != 1 {
 		return fmt.Sprintf("unexpected error %#v", err)
 	}
 	return fmt.Sprint(err.Body[0])
@@ -87,5 +87,30 @@ func TestCallsAfterStop(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("a call blocked after the engine stopped")
+	}
+}
+
+func TestDoorbellFrom(t *testing.T) {
+	sig := func(sender string, body ...any) *dbus.Signal {
+		return &dbus.Signal{Sender: sender, Path: Path, Name: Iface + ".Logged", Body: body}
+	}
+	good := sig(":1.5", "run", uint64(9))
+	if d, ok := doorbellFrom(good, ":1.5"); !ok || d.Run != "run" || d.Seq != 9 {
+		t.Errorf("owner's doorbell: %+v %v", d, ok)
+	}
+	for name, c := range map[string]struct {
+		s     *dbus.Signal
+		owner string
+	}{
+		"other sender": {good, ":1.6"},
+		"no owner":     {good, ""},
+		"wrong body":   {sig(":1.5", "run"), ":1.5"},
+		"wrong type":   {sig(":1.5", "run", int64(9)), ":1.5"},
+		"other path":   {&dbus.Signal{Sender: ":1.5", Path: "/x", Name: Iface + ".Logged", Body: good.Body}, ":1.5"},
+		"other signal": {&dbus.Signal{Sender: ":1.5", Path: Path, Name: Iface + ".Other", Body: good.Body}, ":1.5"},
+	} {
+		if _, ok := doorbellFrom(c.s, c.owner); ok {
+			t.Errorf("%s was accepted", name)
+		}
 	}
 }
