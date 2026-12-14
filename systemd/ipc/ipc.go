@@ -210,6 +210,10 @@ func DialAt(addr string) (*Client, error) {
 	return &Client{c: c, obj: c.Object(Name, Path)}, nil
 }
 
+// Conn is the client's bus connection, for tests that need to add their own
+// match rules next to the client's.
+func (cl *Client) Conn() *dbus.Conn { return cl.c }
+
 func (cl *Client) call(method string, args ...any) *dbus.Call {
 	call := cl.obj.Call(Iface+"."+method, 0, args...)
 	if e, ok := call.Err.(dbus.Error); ok {
@@ -396,6 +400,10 @@ func (cl *Client) WatchLoggedCancel() (<-chan Doorbell, func(), error) {
 			close(stop)
 		})
 	}
+	// Note: godbus delivers signals on separate goroutines when the channel
+	// is full, so the order of NameOwnerChanged against doorbells can be lost
+	// under heavy load. dbus-daemon already enforces the sender through the
+	// match rule, and the client's 30 s safety poll limits the damage.
 	go func() {
 		defer close(out)
 		for {

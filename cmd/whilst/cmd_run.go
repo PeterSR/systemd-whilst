@@ -138,7 +138,7 @@ func cmdRun(args []string) error {
 		watchFiles(watched)
 		if !e.Do(func() { e.Reload(comp); exporter.Reset(e.Exports()) }) {
 			// The engine stopped; the process is shutting down.
-			return nil, errors.New("whilst is stopping")
+			return nil, ipc.ErrStopping
 		}
 		return comp, nil
 	}

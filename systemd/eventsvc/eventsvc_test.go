@@ -52,6 +52,8 @@ func privateBusCmd(t *testing.T) (string, *exec.Cmd) {
 	}
 	sock := filepath.Join(t.TempDir(), "bus")
 	cmd := exec.Command(path, "--session", "--nofork", "--print-address=1", "--address=unix:path="+sock)
+	// A killed or timed-out test binary must not leave the daemon behind.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	out, _ := cmd.StdoutPipe()
 	if err := cmd.Start(); err != nil {
 		t.Skip(err)
@@ -584,6 +586,52 @@ func TestFinalDoorbell(t *testing.T) {
 	}
 }
 
+// Directly: the final doorbell is sent when Close comes right after the last
+// event. A marker signal from the same connection fences the check: signals
+// from one connection arrive in order, so the doorbell must precede it.
+func TestFinalDoorbellDirect(t *testing.T) {
+	addr := privateBus(t)
+	pub := dialRaw(t, addr)
+	sub := dialRaw(t, addr)
+	if err := sub.AddMatchSignal(dbus.WithMatchInterface(ipc.Iface)); err != nil {
+		t.Fatal(err)
+	}
+	in := make(chan *dbus.Signal, 1000)
+	sub.Signal(in)
+	miss := 0
+	for i := 0; i < 200; i++ {
+		s := eventsvc.New(pub, ipc.Path, ipc.Iface, 0)
+		s.OnEvent(engine.Event{Kind: "engine.stopping"})
+		s.Close()
+		want := s.Log().Cursor().Run
+		if err := pub.Emit(ipc.Path, ipc.Iface+".Marker", want); err != nil {
+			t.Fatal(err)
+		}
+		got := false
+		timeout := time.After(5 * time.Second)
+	wait:
+		for {
+			select {
+			case sig := <-in:
+				if sig.Name == ipc.Iface+".Logged" && len(sig.Body) > 0 && sig.Body[0] == want {
+					got = true
+				}
+				if sig.Name == ipc.Iface+".Marker" {
+					break wait
+				}
+			case <-timeout:
+				t.Fatal("no marker")
+			}
+		}
+		if !got {
+			miss++
+		}
+	}
+	if miss > 0 {
+		t.Errorf("%d of 200 lost the final doorbell", miss)
+	}
+}
+
 // Close does not hang when the bus does not take the doorbell: it gives up
 // after a while.
 func TestCloseBoundedOnWedgedBus(t *testing.T) {
@@ -846,12 +894,36 @@ func TestWatchLoggedSenderAndCancel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The match rule's sender= makes dbus-daemon drop the rogue signal before
+	// it reaches the client. A broad second match lets it through, so the
+	// sender check in doorbellFrom is what is tested.
+	if err := cl.Conn().AddMatchSignal(dbus.WithMatchInterface(ipc.Iface)); err != nil {
+		t.Fatal(err)
+	}
+	rogueSeen := make(chan *dbus.Signal, 16)
+	cl.Conn().Signal(rogueSeen)
 	rogue := dialRaw(t, r.addr)
 	if err := rogue.Emit(ipc.Path, ipc.Iface+".Logged", "rogue", uint64(999999)); err != nil {
 		t.Fatal(err)
 	}
 	r.set("x", 1)
 	d := waitSeq(t, bells, r.svc.Log().Cursor().Seq)
+	// The rogue signal did reach the client (it came before whilst's own).
+	sawRogue := false
+drain:
+	for {
+		select {
+		case sig := <-rogueSeen:
+			if len(sig.Body) == 2 && sig.Body[0] == "rogue" {
+				sawRogue = true
+			}
+		default:
+			break drain
+		}
+	}
+	if !sawRogue {
+		t.Fatal("the rogue signal never reached the client, so the test checks nothing")
+	}
 	if d.Seq >= 999999 || d.Run == "rogue" {
 		t.Fatalf("a rogue doorbell got through: %+v", d)
 	}
