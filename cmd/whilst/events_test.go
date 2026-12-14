@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -439,6 +440,8 @@ func TestCleanQuotesLineSeparatorsAndBidiControls(t *testing.T) {
 func TestNameWithIDIsUnambiguous(t *testing.T) {
 	for _, c := range []struct{ name, id, want string }{
 		{"r", "", "r"}, {"t", "t3", "t [t3]"}, {"", "t3", "[t3]"}, {"", "", "-"}, {"a#b", "", "a#b"},
+		// Names that read like the other forms are quoted.
+		{"x [y]", "", `"x [y]"`}, {"x [y]", "t3", `"x [y]" [t3]`}, {"-", "", `"-"`}, {"[t3]", "", `"[t3]"`}, {`"q"`, "", `"\"q\""`},
 	} {
 		if got := nameWithID(c.name, c.id); got != c.want {
 			t.Errorf("nameWithID(%q, %q) = %q, want %q", c.name, c.id, got, c.want)
@@ -481,7 +484,10 @@ func TestE2EWaitTimeoutThatRoundsToZeroIsRejected(t *testing.T) {
 	x := newE2E(t)
 	for _, tm := range []string{"0.00000000000001", "1e-20"} {
 		env, _, _ := x.env()
-		code, err := env.wait(context.Background(), []string{"fact.value:x=1", "--timeout", tm})
+		// Its own deadline, so a missing check fails fast instead of waiting forever.
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		code, err := env.wait(ctx, []string{"fact.value:x=1", "--timeout", tm})
+		cancel()
 		if code != 2 || err == nil || !strings.Contains(err.Error(), "--timeout") {
 			t.Errorf("%s: code %d, err %v", tm, code, err)
 		}
@@ -501,26 +507,41 @@ func TestE2EWaitTimeoutThatRoundsToZeroIsRejected(t *testing.T) {
 	}
 }
 
-// H2: the client calls give up when their context ends, even if whilst never
-// answers.
-func TestClientCallsHonorContext(t *testing.T) {
-	addr := privateBus(t)
+// hangingBus is a private bus with a whilst that never answers Events or
+// Levels. called gets a value for each call that arrived.
+func hangingBus(t *testing.T) (addr string, called <-chan struct{}) {
+	t.Helper()
+	addr = privateBus(t)
 	conn, err := dbus.Connect(addr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
 	release := make(chan struct{})
-	defer close(release)
+	t.Cleanup(func() { close(release); conn.Close() })
+	seen := make(chan struct{}, 16)
+	hang := func() {
+		select {
+		case seen <- struct{}{}:
+		default:
+		}
+		<-release
+	}
 	if err := conn.ExportMethodTable(map[string]any{
-		"Events": func(string, string, uint32) (string, *dbus.Error) { <-release; return "", nil },
-		"Levels": func() (string, *dbus.Error) { <-release; return "", nil },
+		"Events": func(string, string, uint32) (string, *dbus.Error) { hang(); return "", nil },
+		"Levels": func() (string, *dbus.Error) { hang(); return "", nil },
 	}, ipc.Path, ipc.Iface); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := conn.RequestName(ipc.Name, dbus.NameFlagDoNotQueue); err != nil {
 		t.Fatal(err)
 	}
+	return addr, seen
+}
+
+// H2: the client calls give up when their context ends, even if whilst never
+// answers.
+func TestClientCallsHonorContext(t *testing.T) {
+	addr, _ := hangingBus(t)
 	cl, err := ipc.DialAt(addr)
 	if err != nil {
 		t.Fatal(err)
@@ -542,5 +563,149 @@ func TestClientCallsHonorContext(t *testing.T) {
 			t.Errorf("%s did not return when its context ended", name)
 		}
 		cancel()
+	}
+}
+
+// The loop's adapter passes its context to the real client: against a whilst
+// that never answers, wait times out (exit 1) and a follow stops on cancel.
+func TestClientAPIHonorsContextAgainstHangingWhilst(t *testing.T) {
+	addr, _ := hangingBus(t)
+	cl, err := ipc.DialAt(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	f := &feed{api: clientAPI{cl}, clk: realClock{}, notice: func(string) {}}
+	for _, since := range []string{"", "a:0"} { // the hang is in Levels, then in Events
+		done := make(chan int, 1)
+		go func() {
+			c, _ := runWait(context.Background(), f, waitOpts{sels: sel(t, "rule.fired"), since: since, timeout: 200 * time.Millisecond}, &bytes.Buffer{})
+			done <- c
+		}()
+		select {
+		case c := <-done:
+			if c != 1 {
+				t.Errorf("since %q: exit %d, want 1", since, c)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("since %q: wait did not time out", since)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- f.run(ctx, readSpec{since: "a:0", onEvent: noEvent}) }()
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not stop on cancel")
+	}
+}
+
+// The real signal wiring: a wait stuck on a whilst that never answers ends
+// with exit code 143 soon after SIGTERM. The test binary runs itself as the
+// command.
+func TestSignalHelperProcess(t *testing.T) {
+	addr := os.Getenv("WHILST_TEST_SIGNAL_ADDR")
+	if addr == "" {
+		t.Skip("helper process of TestSIGTERMEndsWaitWith143")
+	}
+	ctx, stop, st := signalContext()
+	defer stop()
+	env := cmdEnv{dial: func() (*ipc.Client, error) { return ipc.DialAt(addr) }, clk: realClock{}, out: os.Stdout, err: os.Stderr, sigCode: st.code}
+	code, _ := env.wait(ctx, []string{"rule.fired", "--timeout", "1h"})
+	os.Exit(code)
+}
+
+func TestSIGTERMEndsWaitWith143(t *testing.T) {
+	addr, called := hangingBus(t)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestSignalHelperProcess$")
+	cmd.Env = append(os.Environ(), "WHILST_TEST_SIGNAL_ADDR="+addr)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	select {
+	case <-called:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the helper never called whilst")
+	}
+	time.Sleep(100 * time.Millisecond) // the call is in flight and the handler is installed
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		var ee *exec.ExitError
+		code := 0
+		if errors.As(err, &ee) {
+			code = ee.ExitCode()
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if code != 143 {
+			t.Fatalf("exit code %d (%v), want 143", code, err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the command did not end after SIGTERM")
+	}
+}
+
+// putLatest keeps the newest restart state, so a flap cannot leave the loop
+// believing whilst is down.
+func TestPutLatestKeepsTheNewestState(t *testing.T) {
+	ch := make(chan bool, 1)
+	for i := 0; i < 50; i++ {
+		putLatest(ch, i%2 == 1) // false, true, ..., ending with true
+	}
+	if up := <-ch; !up {
+		t.Fatal("the last state (up) was lost")
+	}
+	select {
+	case <-ch:
+		t.Fatal("more than one state kept")
+	default:
+	}
+}
+
+// stoppingBus is a whilst that answers every call with the Stopping error.
+func stoppingBus(t *testing.T) string {
+	t.Helper()
+	addr := privateBus(t)
+	conn, err := dbus.Connect(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	stopping := func() *dbus.Error { return dbus.NewError(ipc.StoppingError(ipc.Iface), []any{"whilst is stopping"}) }
+	if err := conn.ExportMethodTable(map[string]any{
+		"Events": func(string, string, uint32) (string, *dbus.Error) { return "", stopping() },
+		"Levels": func() (string, *dbus.Error) { return "", stopping() },
+	}, ipc.Path, ipc.Iface); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.RequestName(ipc.Name, dbus.NameFlagDoNotQueue); err != nil {
+		t.Fatal(err)
+	}
+	return addr
+}
+
+func TestEventsCursorAndLevelsWhileStoppingSayTryAgain(t *testing.T) {
+	addr := stoppingBus(t)
+	for _, args := range [][]string{{"--cursor"}, {"--levels"}, {}} {
+		var out, errw syncBuffer
+		env := cmdEnv{dial: func() (*ipc.Client, error) { return ipc.DialAt(addr) }, clk: realClock{}, out: &out, err: &errw}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		code, err := env.events(ctx, args)
+		cancel()
+		if code != 0 || err == nil || !errors.Is(err, ipc.ErrStopping) || !strings.Contains(err.Error(), "try again") {
+			t.Errorf("%v: code %d, err %v", args, code, err)
+		}
 	}
 }

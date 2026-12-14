@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
@@ -120,7 +121,10 @@ func signalContext() (context.Context, func(), *signalState) {
 	go watchSignals(sigs, cancel, finished, st, signalGrace, os.Exit)
 	var once sync.Once
 	return ctx, func() {
-		once.Do(func() { close(finished) })
+		once.Do(func() {
+			signal.Stop(sigs)
+			close(finished)
+		})
 		cancel()
 	}, st
 }
@@ -287,8 +291,36 @@ func writeJSON(w io.Writer, v any) error {
 	return enc.Encode(v)
 }
 
-// nameWithID is a name and, for a temporary rule, its id: "name [id]".
+// putLatest sends up on a channel of capacity 1, replacing a state nobody has
+// read yet, so the reader always ends up with the newest. It must have one
+// sender.
+func putLatest(ch chan bool, up bool) {
+	for {
+		select {
+		case ch <- up:
+			return
+		default:
+			select {
+			case <-ch:
+			default:
+			}
+		}
+	}
+}
+
+// displayName is a name as shown next to an id: quoted when it could be read
+// as something else ("-" for no name, an id in brackets, a quoted name).
+func displayName(name string) string {
+	if name == "-" || strings.HasPrefix(name, "[") || strings.HasPrefix(name, `"`) || strings.Contains(name, " [") {
+		return strconv.Quote(name)
+	}
+	return name
+}
+
+// nameWithID is a name and, for a temporary rule, its id: "name [id]". A name
+// that could be mistaken for that form is quoted.
 func nameWithID(name, id string) string {
+	name = displayName(name)
 	switch {
 	case name != "" && id != "":
 		return name + " [" + id + "]"
@@ -361,13 +393,8 @@ func (e cmdEnv) connect(follow bool) (*feed, func(), error) {
 		}
 		cancel = cancelBells
 		f.bells = bells
-		notes := make(chan bool, 16)
-		if err := cl.WatchRestarts(func(up bool) {
-			select {
-			case notes <- up:
-			default:
-			}
-		}); err != nil {
+		notes := make(chan bool, 1)
+		if err := cl.WatchRestarts(func(up bool) { putLatest(notes, up) }); err != nil {
 			e.noticef("warning: cannot watch for restarts of the service: %v", err)
 		} else {
 			f.notes = notes
