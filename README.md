@@ -320,6 +320,13 @@ whilst why TARGET                      why an output is or is not held, or why a
 whilst check [PATH]                    load and type-check a config
 whilst ensure [DURATION] OUTPUT=VALUE... [--while CEL] [--until TIME] [--name NAME]
               [--pid PID] [-- COMMAND...]
+whilst events [--since CURSOR|DURATION] [--follow] [--json] [SELECTOR...]
+                                       the event log: what changed and why
+whilst events --levels [--json] [SELECTOR...]
+                                       the current state of every track
+whilst events --cursor                 print the log's current cursor
+whilst wait SELECTOR... [--since CURSOR | --level] [--timeout DURATION] [--json]
+                                       wait for an event (or, with --level, a state)
 whilst release ID | NAME | --all       drop temporary rules
 whilst reload                          re-read the config
 whilst presets [NAME]                  list or print presets
@@ -341,6 +348,30 @@ whilst ensure 1h units=system:example.service      # a system unit, if a polkit 
 ```
 
 `ensure` applies the rule before it returns, and with a command it refuses to start the command if a lock could not be taken. A condition that cannot be checked yet (a fact not read since start) is not a refusal: the rule applies as soon as it can. Rules tied to a command or pid end when that `whilst ensure` process exits; if the whilst service restarts meanwhile, the rule is added again automatically. SIGTERM and SIGHUP sent to `whilst ensure` are passed on to the command. Other temporary rules survive restarts of whilst, unless their `--while` condition no longer compiles against the config (a reload keeps such a rule in its current state instead). Signals that were ignored when `whilst ensure` started (for example under `nohup`) stay ignored, for it and for the command.
+
+### Events and waiting
+
+`whilst events` reads the event log the service keeps in memory (the last 1000 events of this run): one line per event with the time, kind, name (`name#id` for a temporary rule), `previous -> state` and the cause. A track that disappeared (a rule removed by a reload, a temporary rule dropped) shows as `removed`. `--json` prints one JSON object per line.
+
+```sh
+whilst events                          # everything kept
+whilst events --since 5m rule.match    # the last five minutes of rule changes
+whilst events --follow                 # keep reading; Ctrl-C ends it (exit 130)
+whilst events --levels                 # the current states
+whilst events --cursor                 # the position of the newest event
+```
+
+`--since` takes a cursor (`RUN:SEQ`, as `--cursor` prints), a duration such as `5m`, or `@UNIXMS`. `--follow` prints a notice line when events may have been missed (the service restarted, or its log dropped them) and when the service stops or comes back.
+
+A selector is `KIND[:NAME][=STATE]`, and several are ORed. `KIND` is a glob (`rule.match`, `rule.*`, `output.held`), `NAME` and `STATE` match exactly. The first `:` starts the name and the first `=` after it starts the state, so `fact.value:env=A=b` is name `env`, state `A=b`, and `output.held:inhibit:sleep=held` is name `inhibit:sleep`. A state is only valid on kinds that have one (not on edges such as `rule.fired`, except `machine.moved`). A rule name containing `=` needs `--selector-json`, which takes a JSON list of `{"kind", "name", "state"}` objects (or one object), and can be repeated.
+
+`whilst wait SELECTOR...` blocks until an event matches and prints it. It is edge-only: it reacts to events after it starts, or after `--since CURSOR`, so this cannot miss an event the trigger causes:
+
+```sh
+c=$(whilst events --cursor); trigger; whilst wait rule.match:backup=matched --since "$c"
+```
+
+With `--level` it first checks the current states and exits at once, printing the level, if one matches a selector that has a `=STATE`; otherwise it waits like before. `--level` and `--since` cannot be combined. Exit codes: 0 on a match, 1 on timeout (`--timeout`, default `1h`, `0` for no limit), 2 on an error, 130 on Ctrl-C. If the service restarts during a wait, the new run is read from its first event (with `--level` the states are checked again). If it stops and does not return, `wait` prints a notice and keeps waiting until its timeout.
 
 ## Uninstall
 

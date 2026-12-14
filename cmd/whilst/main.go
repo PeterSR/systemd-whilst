@@ -47,6 +47,13 @@ Usage:
   whilst check [PATH]                    load and type-check a config
   whilst ensure [DURATION] OUTPUT=VALUE... [flags] [-- COMMAND...]
                                          add a temporary top-priority rule
+  whilst events [--since CURSOR|DURATION] [--follow] [--json] [SELECTOR...]
+                                         the event log: what changed and why
+  whilst events --levels [--json] [SELECTOR...]
+                                         the current state of every track
+  whilst events --cursor                 print the log's current cursor
+  whilst wait SELECTOR... [--since CURSOR | --level] [--timeout DURATION] [--json]
+                                         wait for an event (or, with --level, a state)
   whilst release ID | NAME | --all       drop temporary rules
   whilst reload                          re-read the config
   whilst presets [NAME]                  list the built-in presets, or print one
@@ -66,6 +73,22 @@ ensure:
   Flags: --while CEL, --until TIME, --name NAME, --pid PID.
   Without a duration, --until, --pid or a command, the rule stays until
   'whilst release'.
+
+events and wait:
+  SELECTOR is KIND[:NAME][=STATE]. KIND is a glob (rule.match, rule.*, output.held),
+  NAME and STATE match exactly, the first ':' starts the name and the first '='
+  after it the state, so fact.value:env=A=b is name env, state A=b. Selectors
+  are ORed. A name containing '=' needs --selector-json JSON (a list of
+  {"kind","name","state"} objects, or one object; repeatable).
+  whilst events --since 5m                           the last five minutes
+  whilst events --follow rule.match                  rule changes as they happen
+  c=$(whilst events --cursor); trigger; whilst wait rule.match:backup=matched --since "$c"
+  whilst wait rule.match:backup=matched --level      now, or when it next happens
+  --since takes a cursor (RUN:SEQ), a duration (5m) or @UNIXMS. wait is edge-only
+  (events from now on, or after --since) unless --level, which first checks the
+  current states (selectors with a STATE; others and edge kinds only wait).
+  wait exits 0 on a match, 1 on timeout (--timeout, default 1h, 0 for never),
+  2 on an error. --since and --level cannot be combined.
 
 Config: $WHILST_CONFIG or ~/.config/whilst/config.toml
 `
@@ -89,6 +112,10 @@ func main() {
 		err = cmdCheck(args, os.Stdout)
 	case "ensure":
 		code, err = cmdEnsure(args)
+	case "events":
+		code, err = cmdEvents(args)
+	case "wait":
+		code, err = cmdWait(args)
 	case "release":
 		err = cmdRelease(args)
 	case "reload":
@@ -112,6 +139,10 @@ func main() {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "whilst %s: %v\n", cmd, err)
 		var ue usageError
+		var ce codedError
+		if errors.As(err, &ce) {
+			os.Exit(ce.code)
+		}
 		if errors.As(err, &ue) {
 			os.Exit(2)
 		}

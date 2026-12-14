@@ -1,0 +1,421 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/PeterSR/systemd-whilst/systemd/bus"
+	"github.com/PeterSR/systemd-whilst/systemd/eventsvc"
+	"github.com/PeterSR/systemd-whilst/systemd/ipc"
+	"github.com/PeterSR/whilst/config"
+	"github.com/PeterSR/whilst/engine"
+	"github.com/PeterSR/whilst/eventlog"
+	"github.com/PeterSR/whilst/plugin"
+)
+
+func TestParseSince(t *testing.T) {
+	now := time.UnixMilli(1_000_000_000)
+	for _, c := range []struct {
+		in, want string
+		bad      bool
+	}{
+		{in: "5m", want: "@999700000"},
+		{in: "1.5", want: "@994600000"},
+		{in: "@123", want: "@123"},
+		{in: "abc123:7", want: "abc123:7"},
+		{in: "99999h", want: "@0"}, // before 1970 clamps
+		{in: "-5m", bad: true},
+		{in: "", bad: true},
+		{in: "@", bad: true},
+		{in: "@12x", bad: true},
+		{in: "run:", bad: true},
+		{in: "run:-1", bad: true},
+		{in: "soon", bad: true},
+		{in: "1e30", bad: true}, // would overflow a Duration
+	} {
+		got, err := parseSince(c.in, now)
+		if (err != nil) != c.bad || got != c.want {
+			t.Errorf("parseSince(%q) = %q, %v", c.in, got, err)
+		}
+	}
+}
+
+func TestSelectorFlags(t *testing.T) {
+	var sf selectorFlags
+	sf.add(`{"kind":"rule.match","name":"a=b"}`)
+	sf.add(`[{"kind":"fact.value","state":"x"},{"kind":"rule.fired"}]`)
+	sels, err := sf.parse([]string{"fact.value:env=A=b", "output.held:inhibit:sleep=held", "machine.moved:trip=home"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sels) != 6 {
+		t.Fatalf("%d selectors", len(sels))
+	}
+	if *sels[0].Name != "env" || *sels[0].State != "A=b" {
+		t.Errorf("%+v", sels[0])
+	}
+	if *sels[1].Name != "inhibit:sleep" || *sels[1].State != "held" {
+		t.Errorf("%+v", sels[1])
+	}
+	if *sels[3].Name != "a=b" {
+		t.Errorf("%+v", sels[3])
+	}
+	for _, bad := range []string{"", "=x", ":x", "rule.fired=x", "rule.match:=x", "[", "rule.["} {
+		var s selectorFlags
+		if _, err := s.parse([]string{bad}); err == nil {
+			t.Errorf("selector %q accepted", bad)
+		}
+	}
+	var s selectorFlags
+	s.add(`{"kind":"rule.match","bogus":1}`)
+	if _, err := s.parse(nil); err == nil {
+		t.Error("unknown JSON field accepted")
+	}
+	if filterJSON(nil) != "" {
+		t.Error("empty filter is not empty")
+	}
+}
+
+func TestFormatEvent(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.Local)
+	at := time.Date(2026, 12, 1, 9, 8, 7, 6_000_000, time.Local)
+	for _, c := range []struct {
+		ev   eventlog.Event
+		want string
+	}{
+		{eventlog.Event{Time: at, Kind: "rule.match", Name: "r", Prev: "unmatched", State: "matched", Cause: "ac is true"},
+			"09:08:07.006  rule.match       r  unmatched -> matched  (ac is true)"},
+		{eventlog.Event{Time: at, Kind: "rule.match", Name: "t", ID: "t3", State: "matched"},
+			"09:08:07.006  rule.match       t#t3  (new) -> matched"},
+		{eventlog.Event{Time: at, Kind: "rule.match", Name: "gone", Prev: "matched", State: "removed", Detail: map[string]any{"removed": true}},
+			"09:08:07.006  rule.match       gone  removed (was matched)"},
+		{eventlog.Event{Time: at, Kind: "rule.fired", Name: "r"}, "09:08:07.006  rule.fired       r"},
+		{eventlog.Event{Time: at, Kind: "engine.started"}, "09:08:07.006  engine.started   -"},
+		{eventlog.Event{Time: at, Kind: "fact.health", Name: "f", Prev: "ok", State: "ok"},
+			"09:08:07.006  fact.health      f  ok (details changed)"},
+		{eventlog.Event{Time: at, Kind: "fact.value", Name: "f", State: "removed"},
+			"09:08:07.006  fact.value       f  (new) -> removed"}, // a value that reads "removed" is not a removal
+		{eventlog.Event{Time: at, Kind: "fact.value", Name: "f\x1b[2J", State: "x"},
+			`09:08:07.006  fact.value       "f\x1b[2J"  (new) -> x`},
+		{eventlog.Event{Time: at.AddDate(0, 0, -2), Kind: "rule.fired", Name: "r"}, "2026-11-29 09:08:07  rule.fired       r"},
+	} {
+		if got := formatEvent(c.ev, now); got != c.want {
+			t.Errorf("got  %q\nwant %q", got, c.want)
+		}
+	}
+}
+
+// --- end to end over a private bus ---
+
+type e2e struct {
+	t    *testing.T
+	addr string
+	e    *engine.Engine
+	svc  *eventsvc.Service
+}
+
+func privateBus(t *testing.T) string {
+	t.Helper()
+	path, err := exec.LookPath("dbus-daemon")
+	if err != nil {
+		t.Skip("dbus-daemon is not available")
+	}
+	sock := filepath.Join(t.TempDir(), "bus")
+	cmd := exec.Command(path, "--session", "--nofork", "--print-address=1", "--address=unix:path="+sock)
+	out, _ := cmd.StdoutPipe()
+	if err := cmd.Start(); err != nil {
+		t.Skip(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	addr, err := bufio.NewReader(out).ReadString('\n')
+	if err != nil {
+		t.Skip(err)
+	}
+	return strings.TrimSpace(addr)
+}
+
+const e2eConfig = "[fact.x]\nstate = true\ninitial = 0\n[fact.y]\nstate = true\ninitial = 0\n"
+
+func newE2E(t *testing.T) *e2e {
+	t.Helper()
+	addr := privateBus(t)
+	hub := bus.NewHubAt(addr)
+	t.Cleanup(hub.Close)
+	conn, err := hub.Conn(bus.Session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "c.toml")
+	if err := os.WriteFile(cfgPath, []byte(e2eConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath, config.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	comp, err := engine.Compile(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := eventsvc.New(conn, ipc.Path, ipc.Iface, 0)
+	e := engine.New(comp, engine.Deps{OnEvent: svc.OnEvent})
+	svc.Bind(e)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); _ = e.Run(ctx) }()
+	if err := ipc.Serve(hub, e, nil, svc); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("Run did not return")
+		}
+		svc.Close()
+	})
+	return &e2e{t: t, addr: addr, e: e, svc: svc}
+}
+
+func (x *e2e) set(name string, v int64) {
+	x.t.Helper()
+	if !x.e.Do(func() { x.e.Apply(plugin.Update{Fact: name, Value: v}, time.Now()) }) {
+		x.t.Fatal("engine stopped")
+	}
+}
+
+// syncBuffer is a bytes.Buffer that a test can read while a command writes.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func (s *syncBuffer) Len() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Len()
+}
+
+func (x *e2e) env() (cmdEnv, *syncBuffer, *syncBuffer) {
+	var out, errw syncBuffer
+	return cmdEnv{dial: func() (*ipc.Client, error) { return ipc.DialAt(x.addr) }, clk: realClock{}, out: &out, err: &errw}, &out, &errw
+}
+
+func TestE2EEventsLevelsAndCursor(t *testing.T) {
+	x := newE2E(t)
+	x.set("x", 1)
+	env, out, _ := x.env()
+	code, err := env.events(context.Background(), []string{"--levels", "fact.value:x"})
+	if err != nil || code != 0 {
+		t.Fatal(code, err)
+	}
+	if got := out.String(); !strings.Contains(got, "fact.value") || !strings.Contains(got, "x") || !strings.Contains(got, "1") || strings.Contains(got, " y ") {
+		t.Fatalf("levels:\n%s", got)
+	}
+
+	env, out, _ = x.env()
+	if code, err := env.events(context.Background(), []string{"--levels", "--json", "--selector-json", `{"kind":"fact.value","name":"y"}`}); err != nil || code != 0 {
+		t.Fatal(code, err)
+	}
+	var lv eventsvc.LevelsReply
+	if err := json.Unmarshal([]byte(out.String()), &lv); err != nil {
+		t.Fatal(err, out.String())
+	}
+	if len(lv.Levels) != 1 || lv.Levels[0].Name != "y" || lv.Run == "" {
+		t.Fatalf("%+v", lv)
+	}
+
+	env, out, _ = x.env()
+	if code, err := env.events(context.Background(), []string{"--cursor"}); err != nil || code != 0 {
+		t.Fatal(code, err)
+	}
+	if _, err := eventlog.ParseCursor(strings.TrimSpace(out.String())); err != nil {
+		t.Fatalf("cursor %q: %v", out.String(), err)
+	}
+
+	// The events themselves, once, and as JSON.
+	env, out, _ = x.env()
+	if code, err := env.events(context.Background(), []string{"--json", "fact.value:x=1"}); err != nil || code != 0 {
+		t.Fatal(code, err)
+	}
+	var ev eventlog.Event
+	if err := json.Unmarshal(bytes.TrimSpace([]byte(out.String())), &ev); err != nil || ev.State != "1" || ev.Prev != "0" {
+		t.Fatalf("%v: %q", err, out.String())
+	}
+}
+
+func TestE2EEventsFlagErrors(t *testing.T) {
+	x := newE2E(t)
+	for _, args := range [][]string{
+		{"--cursor", "--levels"},
+		{"--levels", "--follow"},
+		{"--levels", "--since", "5m"},
+		{"--since", "nope"},
+		{"rule.fired=x"},
+	} {
+		env, _, _ := x.env()
+		if _, err := env.events(context.Background(), args); err == nil {
+			t.Errorf("%v accepted", args)
+		} else if _, ok := err.(usageError); !ok {
+			t.Errorf("%v: %v is not a usage error", args, err)
+		}
+	}
+}
+
+func TestE2EWaitMatchesEventAfterCursor(t *testing.T) {
+	x := newE2E(t)
+	env, out, _ := x.env()
+	if _, err := env.events(context.Background(), []string{"--cursor"}); err != nil {
+		t.Fatal(err)
+	}
+	cursor := strings.TrimSpace(out.String())
+	x.set("x", 5) // between the cursor and the wait
+	env, out, _ = x.env()
+	code, err := env.wait(context.Background(), []string{"fact.value:x=5", "--since", cursor, "--timeout", "10s"})
+	if code != 0 || err != nil {
+		t.Fatal(code, err)
+	}
+	if !strings.Contains(out.String(), "0 -> 5") {
+		t.Fatalf("output %q", out.String())
+	}
+}
+
+func TestE2EWaitLiveEvent(t *testing.T) {
+	x := newE2E(t)
+	env, out, _ := x.env()
+	type res struct {
+		code int
+		err  error
+	}
+	done := make(chan res, 1)
+	go func() {
+		c, err := env.wait(context.Background(), []string{"fact.value:y=9", "--timeout", "20s", "--json"})
+		done <- res{c, err}
+	}()
+	// Keep changing y until the wait has seen it: it starts reading some time
+	// after this goroutine, and an event before its cursor does not count.
+	deadline := time.After(10 * time.Second)
+	for v := int64(1); ; v++ {
+		select {
+		case r := <-done:
+			if r.code != 0 || r.err != nil {
+				t.Fatal(r.code, r.err)
+			}
+			var ev eventlog.Event
+			if err := json.Unmarshal(bytes.TrimSpace([]byte(out.String())), &ev); err != nil || ev.Name != "y" || ev.State != "9" {
+				t.Fatalf("%v: %q", err, out.String())
+			}
+			return
+		case <-deadline:
+			t.Fatal("wait did not return")
+		case <-time.After(20 * time.Millisecond):
+			x.set("y", 8+v%2) // 9, 8, 9, ... so every other change is a match
+		}
+	}
+}
+
+func TestE2EWaitLevelAlreadySatisfiedAndTimeout(t *testing.T) {
+	x := newE2E(t)
+	x.set("x", 3)
+	env, out, _ := x.env()
+	code, err := env.wait(context.Background(), []string{"fact.value:x=3", "--level"})
+	if code != 0 || err != nil || !strings.Contains(out.String(), "fact.value") {
+		t.Fatal(code, err, out.String())
+	}
+	// A level that does not hold and nothing changes: exit 1.
+	env, out, errw := x.env()
+	code, err = env.wait(context.Background(), []string{"fact.value:x=4", "--level", "--timeout", "100ms"})
+	if code != 1 || err != nil || out.Len() != 0 || !strings.Contains(errw.String(), "timed out") {
+		t.Fatal(code, err, out.String(), errw.String())
+	}
+	// Plain wait for the same value: it already holds but is not an event.
+	env, _, _ = x.env()
+	code, err = env.wait(context.Background(), []string{"fact.value:x=3", "--timeout", "100ms"})
+	if code != 1 || err != nil {
+		t.Fatal(code, err)
+	}
+}
+
+func TestE2EWaitErrorsExit2(t *testing.T) {
+	x := newE2E(t)
+	for _, args := range [][]string{
+		nil,              // no selector
+		{"rule.fired=x"}, // state on an edge kind
+		{"fact.value:x=1", "--level", "--since", "5m"}, // both
+		{"fact.value:x=1", "--since", "garbage"},
+		{"fact.value:x=1", "--timeout", "soon"},
+		{"fact.value:x=1", "--timeout", "-1s"},
+		{"fact.value:x=1", "--selector-json", "{"},
+	} {
+		env, _, _ := x.env()
+		code, err := env.wait(context.Background(), append([]string{"--timeout", "100ms"}, args...))
+		if code != 2 || err == nil {
+			t.Errorf("%v: code %d, err %v", args, code, err)
+		}
+	}
+	// A cursor past the newest event is rejected by the daemon: exit 2.
+	env, _, _ := x.env()
+	cl, _ := ipc.DialAt(x.addr)
+	lv, _ := cl.Levels()
+	cl.Close()
+	c, _ := eventlog.ParseCursor(lv.Cursor)
+	code, err := env.wait(context.Background(), []string{"fact.value:x=1", "--since", eventlog.Cursor{Run: c.Run, Seq: c.Seq + 100}.String(), "--timeout", "1s"})
+	if code != 2 || err == nil {
+		t.Fatal(code, err)
+	}
+}
+
+func TestE2EWaitNotRunningExits2(t *testing.T) {
+	addr := privateBus(t)
+	var out, errw syncBuffer
+	env := cmdEnv{dial: func() (*ipc.Client, error) { return ipc.DialAt(addr) }, clk: realClock{}, out: &out, err: &errw}
+	code, err := env.wait(context.Background(), []string{"rule.fired", "--timeout", "1s"})
+	if code != 2 || err == nil || !strings.Contains(err.Error(), "not running") {
+		t.Fatal(code, err)
+	}
+}
+
+func TestE2EEventsFollowDeliversAndStopsOnCancel(t *testing.T) {
+	x := newE2E(t)
+	env, out, _ := x.env()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan int, 1)
+	go func() {
+		c, _ := env.events(ctx, []string{"--follow", "--json", "fact.value:y"})
+		done <- c
+	}()
+	// Change y until the follower has printed one (it may start reading after the first).
+	for v := int64(1); !strings.Contains(out.String(), `"state":"`); v++ {
+		x.set("y", v)
+		time.Sleep(20 * time.Millisecond)
+		if v > 400 {
+			t.Fatal("no event followed")
+		}
+	}
+	cancel()
+	if c := <-done; c != 130 {
+		t.Fatal(c)
+	}
+}
