@@ -55,8 +55,12 @@ type LevelsReply struct {
 
 // closeWait bounds how long Close waits for the sender to exit, so a wedged
 // bus cannot hold up the shutdown.
-var closeWait = 2 * time.Second
+var closeWait atomic.Int64 // nanoseconds
 
+func init() { closeWait.Store(int64(2 * time.Second)) }
+
+// errStopping mirrors ipc.ErrStopping; the packages cannot share it because
+// ipc imports eventsvc.
 var errStopping = errors.New("whilst is stopping")
 
 // Service is the event log and its D-Bus face.
@@ -141,7 +145,7 @@ func (s *Service) Close() {
 	s.mu.Unlock()
 	select {
 	case <-s.exited:
-	case <-time.After(closeWait):
+	case <-time.After(time.Duration(closeWait.Load())):
 		slog.Warn("events: the doorbell sender did not stop in time; the bus may be stuck")
 	}
 }
@@ -188,6 +192,7 @@ func (s *Service) run() {
 func (s *Service) dbusErr(err error) *dbus.Error {
 	name := s.iface + ".Error"
 	if errors.Is(err, errStopping) {
+		// Same name as ipc.StoppingError (not shared, import cycle).
 		name = s.iface + ".Stopping"
 	}
 	return dbus.NewError(name, []any{err.Error()})

@@ -438,6 +438,7 @@ and for the event log (package `systemd/eventsvc`, client methods in `systemd/ip
 
 - `Events(s since, s filter, u limit) -> s`: JSON `{"run", "events", "next", "gap", "more"}`. `since` is `RUN:SEQ` (events after it), `""` (everything kept) or `@UNIXMS`. `filter` is a JSON list of selectors `{"kind": GLOB, "name": NAME, "state": STATE}`, ORed, or `""` for all. `limit` 0 means 500. The log keeps the last 1000 events of this process run in memory.
 - `Levels() -> s`: JSON `{"run", "cursor", "levels": [{kind, name, id, state, since, detail}]}`, the engine's current states and the cursor they agree with.
+- Errors: while whilst is shutting down, the methods answer the D-Bus error `io.github.PeterSR.Whilst1.Stopping`; other failures use `io.github.PeterSR.Whilst1.Error`.
 - signal `Logged(s run, t seq)`: a doorbell with the newest event's position, never the event. Several events can share one doorbell. Subscribe before the first `Levels` or `Events` call, call `Events` from your own `next` on each doorbell, and also every 30 seconds in case one is lost.
 
 ## Architecture
