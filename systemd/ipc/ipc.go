@@ -3,6 +3,7 @@
 package ipc
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -215,7 +216,13 @@ func DialAt(addr string) (*Client, error) {
 func (cl *Client) Conn() *dbus.Conn { return cl.c }
 
 func (cl *Client) call(method string, args ...any) *dbus.Call {
-	call := cl.obj.Call(Iface+"."+method, 0, args...)
+	return cl.callContext(context.Background(), method, args...)
+}
+
+// callContext is call that gives up when ctx ends (the call then fails with
+// the context's error).
+func (cl *Client) callContext(ctx context.Context, method string, args ...any) *dbus.Call {
+	call := cl.obj.CallWithContext(ctx, Iface+"."+method, 0, args...)
 	if e, ok := call.Err.(dbus.Error); ok {
 		switch e.Name {
 		case "org.freedesktop.DBus.Error.ServiceUnknown", "org.freedesktop.DBus.Error.NameHasNoOwner":
@@ -314,9 +321,15 @@ func (cl *Client) Reload() (string, error) {
 // the reply's Next, Gap and More). filter is a JSON list of selectors, or ""
 // for all; limit 0 means the daemon's default.
 func (cl *Client) Events(since, filter string, limit uint32) (eventlog.Reply, error) {
+	return cl.EventsContext(context.Background(), since, filter, limit)
+}
+
+// EventsContext is Events that returns when ctx ends, even if whilst never
+// answers.
+func (cl *Client) EventsContext(ctx context.Context, since, filter string, limit uint32) (eventlog.Reply, error) {
 	var r eventlog.Reply
 	var raw string
-	if err := cl.call(eventsvc.MethodEvents, since, filter, limit).Store(&raw); err != nil {
+	if err := cl.callContext(ctx, eventsvc.MethodEvents, since, filter, limit).Store(&raw); err != nil {
 		return r, err
 	}
 	err := json.Unmarshal([]byte(raw), &r)
@@ -325,9 +338,15 @@ func (cl *Client) Events(since, filter string, limit uint32) (eventlog.Reply, er
 
 // Levels reads every track's state and the log cursor they agree with.
 func (cl *Client) Levels() (eventsvc.LevelsReply, error) {
+	return cl.LevelsContext(context.Background())
+}
+
+// LevelsContext is Levels that returns when ctx ends, even if whilst never
+// answers.
+func (cl *Client) LevelsContext(ctx context.Context) (eventsvc.LevelsReply, error) {
 	var r eventsvc.LevelsReply
 	var raw string
-	if err := cl.call(eventsvc.MethodLevels).Store(&raw); err != nil {
+	if err := cl.callContext(ctx, eventsvc.MethodLevels).Store(&raw); err != nil {
 		return r, err
 	}
 	err := json.Unmarshal([]byte(raw), &r)

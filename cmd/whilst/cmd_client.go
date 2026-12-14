@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -768,7 +769,7 @@ func parseDuration(s string) (time.Duration, error) {
 	if d, err := time.ParseDuration(s); err == nil {
 		return d, nil
 	}
-	if h, err := strconv.ParseFloat(s, 64); err == nil && h >= 0 {
+	if h, err := strconv.ParseFloat(s, 64); err == nil && h >= 0 && h < float64(math.MaxInt64)/float64(time.Hour) {
 		return time.Duration(h * float64(time.Hour)), nil
 	}
 	return 0, fmt.Errorf("invalid duration %q", s)
