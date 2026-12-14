@@ -88,9 +88,9 @@ events and wait:
   A removal event (a track that went away) matches only selectors without a
   STATE; =removed matches a state or value that reads "removed". Names and
   states over 400 bytes are rejected. --cursor and --levels fail while whilst
-  is stopping. wait is edge-only
-  (events from now on, or after --since) unless --level, which first checks the
-  current states (selectors with a STATE; others and edge kinds only wait).
+  is stopping. wait is edge-only (events from now on, or after --since) unless
+  --level, which first checks the current states (selectors with a STATE;
+  others and edge kinds only wait).
   wait exits 0 on a match, 1 on timeout (--timeout, default 1h, 0 for never),
   2 on an error, 128+N after signal N (130 Ctrl-C, 143 SIGTERM, 129 SIGHUP).
   --since and --level cannot be combined.

@@ -291,6 +291,16 @@ func writeJSON(w io.Writer, v any) error {
 	return enc.Encode(v)
 }
 
+// zeroLiteral reports a duration argument that is zero as written ("0", "0s",
+// "0e5"), as opposed to one that only rounds down to zero.
+func zeroLiteral(s string) bool {
+	s = strings.TrimSpace(s)
+	if f, err := strconv.ParseFloat(s, 64); err == nil {
+		return f == 0
+	}
+	return !strings.ContainsAny(s, "123456789") // a Go duration such as 0h0m
+}
+
 // putLatest sends up on a channel of capacity 1, replacing a state nobody has
 // read yet, so the reader always ends up with the newest. It must have one
 // sender.
@@ -311,7 +321,7 @@ func putLatest(ch chan bool, up bool) {
 // displayName is a name as shown next to an id: quoted when it could be read
 // as something else ("-" for no name, an id in brackets, a quoted name).
 func displayName(name string) string {
-	if name == "-" || strings.HasPrefix(name, "[") || strings.HasPrefix(name, `"`) || strings.Contains(name, " [") {
+	if name == "-" || strings.HasPrefix(name, "[") || strings.HasPrefix(name, `"`) || strings.Contains(name, " [") || clean(name) != name {
 		return strconv.Quote(name)
 	}
 	return name
@@ -343,7 +353,7 @@ func fmtTime(t, now time.Time) string {
 // formatEvent is the one human line of an event.
 func formatEvent(ev eventlog.Event, now time.Time) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s  %-15s  %s", fmtTime(ev.Time, now), clean(ev.Kind), clean(nameWithID(ev.Name, ev.ID)))
+	fmt.Fprintf(&b, "%s  %-15s  %s", fmtTime(ev.Time, now), clean(ev.Kind), nameWithID(ev.Name, ev.ID))
 	removed, _ := ev.Detail["removed"].(bool)
 	switch {
 	case removed:
@@ -369,7 +379,7 @@ func formatEvent(ev eventlog.Event, now time.Time) string {
 
 // formatLevel is the one human line of a level.
 func formatLevel(l eventlog.Level, now time.Time) string {
-	return fmt.Sprintf("%-15s  %s  %s  (since %s)", clean(l.Kind), clean(nameWithID(l.Name, l.ID)), clean(l.State), fmtTime(l.Since, now))
+	return fmt.Sprintf("%-15s  %s  %s  (since %s)", clean(l.Kind), nameWithID(l.Name, l.ID), clean(l.State), fmtTime(l.Since, now))
 }
 
 func (e cmdEnv) noticef(format string, a ...any) {
@@ -520,7 +530,7 @@ func (e cmdEnv) printLevels(lv eventsvc.LevelsReply, asJSON bool) error {
 	now := e.clk.Now()
 	tw := tabwriter.NewWriter(e.out, 0, 4, 2, ' ', 0)
 	for _, l := range lv.Levels {
-		fmt.Fprintf(tw, "%s\t%s\t%s\tsince %s\n", clean(l.Kind), clean(nameWithID(l.Name, l.ID)), clean(l.State), fmtTime(l.Since, now))
+		fmt.Fprintf(tw, "%s\t%s\t%s\tsince %s\n", clean(l.Kind), nameWithID(l.Name, l.ID), clean(l.State), fmtTime(l.Since, now))
 	}
 	return tw.Flush()
 }
@@ -577,7 +587,7 @@ func (e cmdEnv) waitRun(ctx context.Context, args []string) (int, error) {
 	if strings.HasPrefix(strings.TrimSpace(*timeout), "-") {
 		return 0, errors.New("--timeout cannot be negative")
 	}
-	if d == 0 && strings.ContainsAny(*timeout, "123456789") {
+	if d == 0 && !zeroLiteral(*timeout) {
 		// Rounded down to nothing: 0 would mean "never time out".
 		return 0, fmt.Errorf("--timeout %q is too short (it rounds to zero; 0 means no limit)", strings.TrimSpace(*timeout))
 	}

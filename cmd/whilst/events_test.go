@@ -135,6 +135,8 @@ func privateBus(t *testing.T) string {
 	}
 	sock := filepath.Join(t.TempDir(), "bus")
 	cmd := exec.Command(path, "--session", "--nofork", "--print-address=1", "--address=unix:path="+sock)
+	// A killed test binary cannot run its cleanup: the kernel stops the bus.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	out, _ := cmd.StdoutPipe()
 	if err := cmd.Start(); err != nil {
 		t.Skip(err)
@@ -442,6 +444,8 @@ func TestNameWithIDIsUnambiguous(t *testing.T) {
 		{"r", "", "r"}, {"t", "t3", "t [t3]"}, {"", "t3", "[t3]"}, {"", "", "-"}, {"a#b", "", "a#b"},
 		// Names that read like the other forms are quoted.
 		{"x [y]", "", `"x [y]"`}, {"x [y]", "t3", `"x [y]" [t3]`}, {"-", "", `"-"`}, {"[t3]", "", `"[t3]"`}, {`"q"`, "", `"\"q\""`},
+		// Controls are quoted in the name only, so these two differ.
+		{"a\x01b [t3]", "", `"a\x01b [t3]"`}, {"a\x01b", "t3", `"a\x01b" [t3]`},
 	} {
 		if got := nameWithID(c.name, c.id); got != c.want {
 			t.Errorf("nameWithID(%q, %q) = %q, want %q", c.name, c.id, got, c.want)
@@ -499,7 +503,7 @@ func TestE2EWaitTimeoutThatRoundsToZeroIsRejected(t *testing.T) {
 	}
 	cursor := strings.TrimSpace(out.String())
 	x.set("x", 7)
-	for _, tm := range []string{"0", "0s", "0.0"} {
+	for _, tm := range []string{"0", "0s", "0.0", "0e5"} {
 		env, _, _ := x.env()
 		if code, err := env.wait(context.Background(), []string{"fact.value:x=7", "--since", cursor, "--timeout", tm}); code != 0 || err != nil {
 			t.Errorf("%s: code %d, err %v", tm, code, err)
@@ -625,6 +629,7 @@ func TestSIGTERMEndsWaitWith143(t *testing.T) {
 	addr, called := hangingBus(t)
 	cmd := exec.Command(os.Args[0], "-test.run=^TestSignalHelperProcess$")
 	cmd.Env = append(os.Environ(), "WHILST_TEST_SIGNAL_ADDR="+addr)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
