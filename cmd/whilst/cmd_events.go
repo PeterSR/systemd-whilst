@@ -330,7 +330,7 @@ func displayName(name string) string {
 // nameWithID is a name and, for a temporary rule, its id: "name [id]". A name
 // that could be mistaken for that form is quoted.
 func nameWithID(name, id string) string {
-	name = displayName(name)
+	name, id = displayName(name), clean(id)
 	switch {
 	case name != "" && id != "":
 		return name + " [" + id + "]"
