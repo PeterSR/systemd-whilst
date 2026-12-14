@@ -24,6 +24,7 @@ import (
 	"log/slog"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 
@@ -51,6 +52,10 @@ type LevelsReply struct {
 	Cursor string           `json:"cursor"`
 	Levels []eventlog.Level `json:"levels"`
 }
+
+// closeWait bounds how long Close waits for the sender to exit, so a wedged
+// bus cannot hold up the shutdown.
+var closeWait = 2 * time.Second
 
 var errStopping = errors.New("whilst is stopping")
 
@@ -114,12 +119,17 @@ func FromEngine(ev engine.Event) eventlog.Event {
 	}
 }
 
-// LevelFromEngine copies an engine level into a log level.
+// LevelFromEngine copies an engine level into a log level, capped as the log
+// caps events, so the level equals what the events rebuild.
 func LevelFromEngine(l engine.Level) eventlog.Level {
-	return eventlog.Level{Kind: l.Kind, Name: l.Name, ID: l.ID, State: l.State, Since: l.Since, Detail: l.Detail}
+	return eventlog.CapLevel(eventlog.Level{Kind: l.Kind, Name: l.Name, ID: l.ID, State: l.State, Since: l.Since, Detail: l.Detail})
 }
 
-// Close stops the sender and makes the methods answer "whilst is stopping".
+// Close stops the sender, which first rings one last doorbell if one is
+// pending, so a watcher learns of the final events (engine.stopping). Levels
+// then answers "whilst is stopping"; Events keeps answering from the log,
+// which does not need the engine. Close waits for the sender for a short
+// while only.
 func (s *Service) Close() {
 	s.mu.Lock()
 	if s.closed {
@@ -129,7 +139,11 @@ func (s *Service) Close() {
 	s.closed = true
 	close(s.done)
 	s.mu.Unlock()
-	<-s.exited
+	select {
+	case <-s.exited:
+	case <-time.After(closeWait):
+		slog.Warn("events: the doorbell sender did not stop in time; the bus may be stuck")
+	}
 }
 
 func (s *Service) isClosed() bool {
@@ -138,40 +152,49 @@ func (s *Service) isClosed() bool {
 	return s.closed
 }
 
+// ring sends the doorbell if one is pending, and reports whether it was.
+func (s *Service) ring() bool {
+	s.mu.Lock()
+	if !s.pending {
+		s.mu.Unlock()
+		return false
+	}
+	s.pending = false
+	s.mu.Unlock()
+	// The newest event at send time, so events that came while the previous
+	// doorbell was on its way share this one.
+	c := s.log.Cursor()
+	if err := s.conn.Emit(s.path, s.iface+"."+SignalLogged, c.Run, c.Seq); err != nil {
+		slog.Debug("events: cannot send a doorbell", "error", err)
+	}
+	return true
+}
+
 func (s *Service) run() {
 	defer close(s.exited)
 	for {
 		select {
 		case <-s.wake:
 		case <-s.done:
+			// The last doorbell, for what came before Close.
+			s.ring()
 			return
 		}
-		for {
-			s.mu.Lock()
-			if s.closed || !s.pending {
-				s.mu.Unlock()
-				break
-			}
-			s.pending = false
-			s.mu.Unlock()
-			// The newest event at send time, so events that came while the
-			// previous doorbell was on its way share this one.
-			c := s.log.Cursor()
-			if err := s.conn.Emit(s.path, s.iface+"."+SignalLogged, c.Run, c.Seq); err != nil {
-				slog.Debug("events: cannot send a doorbell", "error", err)
-			}
+		for s.ring() {
 		}
 	}
 }
 
 func (s *Service) dbusErr(err error) *dbus.Error {
-	return dbus.NewError(s.iface+".Error", []any{err.Error()})
+	name := s.iface + ".Error"
+	if errors.Is(err, errStopping) {
+		name = s.iface + ".Stopping"
+	}
+	return dbus.NewError(name, []any{err.Error()})
 }
 
 func (s *Service) events(since, filter string, limit uint32) (string, *dbus.Error) {
-	if s.isClosed() {
-		return "", s.dbusErr(errStopping)
-	}
+	// Answers even after Close: the log does not need the engine.
 	sel, err := eventlog.ParseSelectorsJSON(filter)
 	if err != nil {
 		return "", s.dbusErr(err)
@@ -196,8 +219,10 @@ func (s *Service) levels() (string, *dbus.Error) {
 		return "", s.dbusErr(errStopping)
 	}
 	var out LevelsReply
-	// Events are appended on the engine goroutine, so none falls between
-	// the levels and the cursor.
+	// Events are appended on the engine goroutine, and the levels are as of
+	// the last projection. Level events come only from a projection, so
+	// none falls between the levels and the cursor; edges are reported as
+	// they happen, so the cursor may be ahead of the levels by edges only.
 	if !e.Do(func() {
 		ls := e.Levels()
 		out.Levels = make([]eventlog.Level, len(ls))
