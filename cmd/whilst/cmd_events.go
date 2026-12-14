@@ -10,6 +10,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -39,34 +41,100 @@ type cmdEnv struct {
 	clk  clock
 	out  io.Writer
 	err  io.Writer
+	// sigCode is the exit code for a run that a signal ended; nil means 130.
+	sigCode func() int
+}
+
+// canceled is the exit code of a run that ctx ended.
+func (e cmdEnv) canceled() int {
+	if e.sigCode != nil {
+		return e.sigCode()
+	}
+	return 130
+}
+
+// How long a command may take to wind down after its first signal, before
+// the process exits anyway (a blocked write to a closed pipe or a bus call
+// that never answers cannot be cancelled); a second signal exits at once.
+const signalGrace = 2 * time.Second
+
+// signalCode is the conventional exit code of a process ended by sig.
+func signalCode(sig os.Signal) int {
+	switch sig {
+	case syscall.SIGTERM:
+		return 128 + 15
+	case syscall.SIGHUP:
+		return 128 + 1
+	}
+	return 128 + 2
+}
+
+// signalState remembers the signal that ended a command.
+type signalState struct {
+	mu  sync.Mutex
+	sig os.Signal
+}
+
+func (s *signalState) code() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sig == nil {
+		return signalCode(syscall.SIGINT)
+	}
+	return signalCode(s.sig)
+}
+
+// watchSignals cancels on the first signal and exits the process (with the
+// signal's code) after grace or on a second signal, unless finished closes
+// first.
+func watchSignals(sigs <-chan os.Signal, cancel context.CancelFunc, finished <-chan struct{}, st *signalState, grace time.Duration, exit func(int)) {
+	select {
+	case sig := <-sigs:
+		st.mu.Lock()
+		st.sig = sig
+		st.mu.Unlock()
+	case <-finished:
+		return
+	}
+	cancel()
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case <-sigs:
+		exit(st.code())
+	case <-timer.C:
+		exit(st.code())
+	case <-finished:
+	}
 }
 
 // signalContext returns a context that ends on SIGINT, SIGTERM or SIGHUP
-// (unless ignored when whilst started).
-func signalContext() (context.Context, context.CancelFunc) {
+// (unless ignored when whilst started), the state saying which signal it was,
+// and a stop function to call when the command is done.
+func signalContext() (context.Context, func(), *signalState) {
 	ctx, cancel := context.WithCancel(context.Background())
-	sigs := make(chan os.Signal, 1)
+	sigs := make(chan os.Signal, 2)
 	notifyUnlessIgnored(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-	go func() {
-		select {
-		case <-sigs:
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
-	return ctx, cancel
+	st := &signalState{}
+	finished := make(chan struct{})
+	go watchSignals(sigs, cancel, finished, st, signalGrace, os.Exit)
+	var once sync.Once
+	return ctx, func() {
+		once.Do(func() { close(finished) })
+		cancel()
+	}, st
 }
 
 func cmdEvents(args []string) (int, error) {
-	ctx, cancel := signalContext()
-	defer cancel()
-	return cmdEnv{dial: dial, clk: realClock{}, out: os.Stdout, err: os.Stderr}.events(ctx, args)
+	ctx, stop, st := signalContext()
+	defer stop()
+	return cmdEnv{dial: dial, clk: realClock{}, out: os.Stdout, err: os.Stderr, sigCode: st.code}.events(ctx, args)
 }
 
 func cmdWait(args []string) (int, error) {
-	ctx, cancel := signalContext()
-	defer cancel()
-	return cmdEnv{dial: dial, clk: realClock{}, out: os.Stdout, err: os.Stderr}.wait(ctx, args)
+	ctx, stop, st := signalContext()
+	defer stop()
+	return cmdEnv{dial: dial, clk: realClock{}, out: os.Stdout, err: os.Stderr, sigCode: st.code}.wait(ctx, args)
 }
 
 // selectorFlags collects --selector-json values. Each value is a JSON list of
@@ -103,6 +171,16 @@ func (s *selectorFlags) parse(positional []string) ([]eventlog.Selector, error) 
 	}
 	if len(sels) > eventlog.MaxSelectors {
 		return nil, fmt.Errorf("more than %d selectors", eventlog.MaxSelectors)
+	}
+	// The log keeps at most MaxString bytes of a name or state, so a longer
+	// one can never match.
+	for _, sel := range sels {
+		if sel.Name != nil && len(*sel.Name) > eventlog.MaxString {
+			return nil, fmt.Errorf("selector name is longer than %d bytes, so it can never match", eventlog.MaxString)
+		}
+		if sel.State != nil && len(*sel.State) > eventlog.MaxString {
+			return nil, fmt.Errorf("selector state is longer than %d bytes, so it can never match", eventlog.MaxString)
+		}
 	}
 	return sels, nil
 }
@@ -180,19 +258,42 @@ func parseSince(s string, now time.Time) (string, error) {
 // characters (a fact value is outside data) would otherwise move the cursor.
 func clean(s string) string {
 	for _, r := range s {
-		if unicode.IsControl(r) {
+		if unsafeRune(r) {
 			return strconv.Quote(s)
 		}
 	}
 	return s
 }
 
+// unsafeRune reports a rune that can move the cursor or reorder the text
+// around it: controls, the line and paragraph separators and the bidi
+// controls.
+func unsafeRune(r rune) bool {
+	switch {
+	case unicode.IsControl(r):
+		return true
+	case r == '\u2028' || r == '\u2029':
+		return true
+	case r >= '\u202a' && r <= '\u202e', r >= '\u2066' && r <= '\u2069':
+		return true
+	}
+	return false
+}
+
+// writeJSON writes v as one line of JSON, with <, > and & as they are.
+func writeJSON(w io.Writer, v any) error {
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	return enc.Encode(v)
+}
+
+// nameWithID is a name and, for a temporary rule, its id: "name [id]".
 func nameWithID(name, id string) string {
 	switch {
 	case name != "" && id != "":
-		return name + "#" + id
+		return name + " [" + id + "]"
 	case id != "":
-		return "#" + id
+		return "[" + id + "]"
 	case name == "":
 		return "-"
 	}
@@ -244,18 +345,21 @@ func (e cmdEnv) noticef(format string, a ...any) {
 }
 
 // connect dials and subscribes to doorbells and restarts, before any read.
-func (e cmdEnv) connect(follow bool) (*ipc.Client, *feed, error) {
+// The returned function ends the subscriptions and closes the connection.
+func (e cmdEnv) connect(follow bool) (*feed, func(), error) {
 	cl, err := e.dial()
 	if err != nil {
 		return nil, nil, err
 	}
-	f := &feed{api: cl, clk: e.clk, notice: func(s string) { e.noticef("%s", s) }}
+	f := &feed{api: clientAPI{cl}, clk: e.clk, notice: func(s string) { e.noticef("%s", s) }}
+	cancel := func() {}
 	if follow {
-		bells, err := cl.WatchLogged()
+		bells, cancelBells, err := cl.WatchLoggedCancel()
 		if err != nil {
 			cl.Close()
 			return nil, nil, err
 		}
+		cancel = cancelBells
 		f.bells = bells
 		notes := make(chan bool, 16)
 		if err := cl.WatchRestarts(func(up bool) {
@@ -269,7 +373,18 @@ func (e cmdEnv) connect(follow bool) (*ipc.Client, *feed, error) {
 			f.notes = notes
 		}
 	}
-	return cl, f, nil
+	return f, func() {
+		cancel()
+		cl.Close()
+	}, nil
+}
+
+// stoppingHint says what to do when whilst answered that it is stopping.
+func stoppingHint(err error) error {
+	if errors.Is(err, ipc.ErrStopping) {
+		return fmt.Errorf("%w (try again when the service has restarted)", err)
+	}
+	return err
 }
 
 func (e cmdEnv) events(ctx context.Context, args []string) (int, error) {
@@ -306,24 +421,24 @@ func (e cmdEnv) events(ctx context.Context, args []string) (int, error) {
 		}
 	}
 
-	cl, f, err := e.connect(*follow)
+	f, closeConn, err := e.connect(*follow)
 	if err != nil {
 		return 0, err
 	}
-	defer cl.Close()
+	defer closeConn()
 
 	switch {
 	case *cursor:
-		lv, err := cl.Levels()
+		lv, err := f.api.Levels(ctx)
 		if err != nil {
-			return 0, err
+			return e.endCode(ctx, stoppingHint(err))
 		}
 		fmt.Fprintln(e.out, lv.Cursor)
 		return 0, nil
 	case *levels:
-		lv, err := cl.Levels()
+		lv, err := f.api.Levels(ctx)
 		if err != nil {
-			return 0, err
+			return e.endCode(ctx, stoppingHint(err))
 		}
 		kept := lv.Levels[:0:0]
 		for _, l := range lv.Levels {
@@ -338,19 +453,23 @@ func (e cmdEnv) events(ctx context.Context, args []string) (int, error) {
 	sp := readSpec{filter: filterJSON(sels), since: sinceArg, once: !*follow}
 	sp.onEvent = func(ev eventlog.Event) (bool, error) {
 		if *asJSON {
-			b, _ := json.Marshal(ev)
-			_, err := fmt.Fprintf(e.out, "%s\n", b)
-			return false, err
+			return false, writeJSON(e.out, ev)
 		}
 		_, err := fmt.Fprintln(e.out, formatEvent(ev, e.clk.Now()))
 		return false, err
 	}
 	err = f.run(ctx, sp)
-	switch {
-	case err == nil:
+	if err == nil {
 		return 0, nil
-	case ctx.Err() != nil:
-		return 130, nil
+	}
+	return e.endCode(ctx, stoppingHint(err))
+}
+
+// endCode is the result of a command that ended with err: the signal's exit
+// code when ctx was canceled, else the error.
+func (e cmdEnv) endCode(ctx context.Context, err error) (int, error) {
+	if ctx.Err() != nil {
+		return e.canceled(), nil
 	}
 	return 0, err
 }
@@ -369,12 +488,7 @@ func (e cmdEnv) printLevels(lv eventsvc.LevelsReply, asJSON bool) error {
 		lv.Levels = []eventlog.Level{}
 	}
 	if asJSON {
-		b, err := json.Marshal(lv)
-		if err != nil {
-			return err
-		}
-		_, err = fmt.Fprintf(e.out, "%s\n", b)
-		return err
+		return writeJSON(e.out, lv)
 	}
 	now := e.clk.Now()
 	tw := tabwriter.NewWriter(e.out, 0, 4, 2, ' ', 0)
@@ -436,6 +550,10 @@ func (e cmdEnv) waitRun(ctx context.Context, args []string) (int, error) {
 	if strings.HasPrefix(strings.TrimSpace(*timeout), "-") {
 		return 0, errors.New("--timeout cannot be negative")
 	}
+	if d == 0 && strings.ContainsAny(*timeout, "123456789") {
+		// Rounded down to nothing: 0 would mean "never time out".
+		return 0, fmt.Errorf("--timeout %q is too short (it rounds to zero; 0 means no limit)", strings.TrimSpace(*timeout))
+	}
 	sinceArg := ""
 	if set["since"] {
 		if sinceArg, err = parseSince(*since, e.clk.Now()); err != nil {
@@ -443,12 +561,12 @@ func (e cmdEnv) waitRun(ctx context.Context, args []string) (int, error) {
 		}
 	}
 
-	cl, f, err := e.connect(true)
+	f, closeConn, err := e.connect(true)
 	if err != nil {
 		return 0, err
 	}
-	defer cl.Close()
-	return runWait(ctx, f, waitOpts{sels: sels, since: sinceArg, level: *level, timeout: d, json: *asJSON}, e.out)
+	defer closeConn()
+	return runWait(ctx, f, waitOpts{sels: sels, since: sinceArg, level: *level, timeout: d, json: *asJSON, sigCode: e.sigCode}, e.out)
 }
 
 // waitOpts is a parsed wait command.
@@ -458,23 +576,33 @@ type waitOpts struct {
 	level   bool
 	timeout time.Duration // zero means forever
 	json    bool
+	sigCode func() int // exit code when ctx ends; nil means 130
 }
 
 // runWait is wait without the command line and the connection: f carries the
 // client, the clock and the notices. It returns the exit code.
 func runWait(ctx context.Context, f *feed, o waitOpts, out io.Writer) (int, error) {
-	var timeoutC <-chan time.Time
+	// The timeout ends the whole run, also a call to whilst that never
+	// answers: it cancels wctx, and timedOut tells it apart from ctx.
+	wctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var timedOut atomic.Bool
 	if o.timeout > 0 {
 		t := f.clk.NewTimer(o.timeout)
 		defer t.Stop()
-		timeoutC = t.C()
+		go func() {
+			select {
+			case <-t.C():
+				timedOut.Store(true)
+				cancel()
+			case <-wctx.Done():
+			}
+		}()
 	}
 	now := f.clk.Now
 	printEvent := func(ev eventlog.Event) error {
 		if o.json {
-			b, _ := json.Marshal(ev)
-			_, err := fmt.Fprintf(out, "%s\n", b)
-			return err
+			return writeJSON(out, ev)
 		}
 		_, err := fmt.Fprintln(out, formatEvent(ev, now()))
 		return err
@@ -486,17 +614,31 @@ func runWait(ctx context.Context, f *feed, o waitOpts, out io.Writer) (int, erro
 				continue
 			}
 			if o.json {
-				b, _ := json.Marshal(l)
-				_, err := fmt.Fprintf(out, "%s\n", b)
-				return true, err
+				return true, writeJSON(out, l)
 			}
 			_, err := fmt.Fprintln(out, formatLevel(l, now()))
 			return true, err
 		}
 		return false, nil
 	}
+	// finish turns the end of the run into an exit code.
+	finish := func(err error) (int, error) {
+		switch {
+		case err == nil:
+			return waitMatched, nil
+		case timedOut.Load() && ctx.Err() == nil:
+			f.notice(fmt.Sprintf("timed out after %s", o.timeout))
+			return waitTimeout, nil
+		case ctx.Err() != nil:
+			if o.sigCode != nil {
+				return o.sigCode(), nil
+			}
+			return 130, nil
+		}
+		return waitFailed, stoppingHint(err)
+	}
 
-	sp := readSpec{filter: filterJSON(o.sels), since: o.since, timeout: timeoutC}
+	sp := readSpec{filter: filterJSON(o.sels), since: o.since}
 	sp.onEvent = func(ev eventlog.Event) (bool, error) {
 		if !anyMatches(o.sels, ev) {
 			return false, nil
@@ -506,14 +648,15 @@ func runWait(ctx context.Context, f *feed, o waitOpts, out io.Writer) (int, erro
 	if o.level || o.since == "" {
 		// One call gives the levels and the cursor they agree with, so no
 		// event falls between the check and the wait.
-		lv, err := f.api.Levels()
+		lv, err := f.api.Levels(wctx)
 		if err != nil {
-			return waitFailed, err
+			return finish(err)
 		}
-		c, err := eventlog.ParseCursor(lv.Cursor)
-		if err != nil {
-			return waitFailed, err
+		if _, err := eventlog.ParseCursor(lv.Cursor); err != nil {
+			return waitFailed, fmt.Errorf("%w: levels cursor: %v", errProtocol, err)
 		}
+		// whilst has answered: from here on a failing read is retried.
+		sp.contacted = true
 		if o.level {
 			if ok, err := checkLevels(lv); ok || err != nil {
 				if err != nil {
@@ -522,20 +665,9 @@ func runWait(ctx context.Context, f *feed, o waitOpts, out io.Writer) (int, erro
 				return waitMatched, nil
 			}
 			sp.onLevels = checkLevels
-			sp.floor = c
 		}
 		sp.since = lv.Cursor
 	}
 
-	err := f.run(ctx, sp)
-	switch {
-	case err == nil:
-		return waitMatched, nil
-	case errors.Is(err, errTimeout):
-		f.notice(fmt.Sprintf("timed out after %s", o.timeout))
-		return waitTimeout, nil
-	case ctx.Err() != nil:
-		return 130, nil
-	}
-	return waitFailed, err
+	return finish(f.run(wctx, sp))
 }

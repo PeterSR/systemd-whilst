@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/godbus/dbus/v5"
 
 	"github.com/PeterSR/systemd-whilst/systemd/bus"
 	"github.com/PeterSR/systemd-whilst/systemd/eventsvc"
@@ -95,7 +98,7 @@ func TestFormatEvent(t *testing.T) {
 		{eventlog.Event{Time: at, Kind: "rule.match", Name: "r", Prev: "unmatched", State: "matched", Cause: "ac is true"},
 			"09:08:07.006  rule.match       r  unmatched -> matched  (ac is true)"},
 		{eventlog.Event{Time: at, Kind: "rule.match", Name: "t", ID: "t3", State: "matched"},
-			"09:08:07.006  rule.match       t#t3  (new) -> matched"},
+			"09:08:07.006  rule.match       t [t3]  (new) -> matched"},
 		{eventlog.Event{Time: at, Kind: "rule.match", Name: "gone", Prev: "matched", State: "removed", Detail: map[string]any{"removed": true}},
 			"09:08:07.006  rule.match       gone  removed (was matched)"},
 		{eventlog.Event{Time: at, Kind: "rule.fired", Name: "r"}, "09:08:07.006  rule.fired       r"},
@@ -417,5 +420,127 @@ func TestE2EEventsFollowDeliversAndStopsOnCancel(t *testing.T) {
 	cancel()
 	if c := <-done; c != 130 {
 		t.Fatal(c)
+	}
+}
+
+func TestCleanQuotesLineSeparatorsAndBidiControls(t *testing.T) {
+	for _, s := range []string{"a\u2028b", "a\u2029b", "a\u202eb", "a\u202ab", "a\u2066b", "a\u2069b", "a\x1bb"} {
+		if got := clean(s); got == s || !strings.HasPrefix(got, `"`) {
+			t.Errorf("clean(%q) = %q, not quoted", s, got)
+		}
+	}
+	for _, s := range []string{"plain", "blåbær", "日本語", "a​b"[:1]} {
+		if got := clean(s); got != s {
+			t.Errorf("clean(%q) = %q", s, got)
+		}
+	}
+}
+
+func TestNameWithIDIsUnambiguous(t *testing.T) {
+	for _, c := range []struct{ name, id, want string }{
+		{"r", "", "r"}, {"t", "t3", "t [t3]"}, {"", "t3", "[t3]"}, {"", "", "-"}, {"a#b", "", "a#b"},
+	} {
+		if got := nameWithID(c.name, c.id); got != c.want {
+			t.Errorf("nameWithID(%q, %q) = %q, want %q", c.name, c.id, got, c.want)
+		}
+	}
+}
+
+func TestJSONOutputIsNotHTMLEscaped(t *testing.T) {
+	var b bytes.Buffer
+	if err := writeJSON(&b, eventlog.Event{Kind: "fact.value", Name: "a<b>&c"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(b.String(), `"a<b>&c"`) || !strings.HasSuffix(b.String(), "\n") {
+		t.Fatalf("%q", b.String())
+	}
+}
+
+func TestSelectorLongerThanLogStringsIsRejected(t *testing.T) {
+	long := strings.Repeat("x", eventlog.MaxString+1)
+	for _, pos := range []string{"fact.value:" + long, "fact.value=" + long} {
+		var s selectorFlags
+		if _, err := s.parse([]string{pos}); err == nil || !strings.Contains(err.Error(), "never match") {
+			t.Errorf("%.30s...: %v", pos, err)
+		}
+	}
+	for _, j := range []string{`{"kind":"fact.value","name":"` + long + `"}`, `{"kind":"fact.value","state":"` + long + `"}`} {
+		var s selectorFlags
+		s.add(j)
+		if _, err := s.parse(nil); err == nil || !strings.Contains(err.Error(), "never match") {
+			t.Errorf("%.40s...: %v", j, err)
+		}
+	}
+	var s selectorFlags
+	if _, err := s.parse([]string{"fact.value:" + long[:eventlog.MaxString] + "=" + long[:eventlog.MaxString]}); err != nil {
+		t.Errorf("selector at the limit: %v", err)
+	}
+}
+
+func TestE2EWaitTimeoutThatRoundsToZeroIsRejected(t *testing.T) {
+	x := newE2E(t)
+	for _, tm := range []string{"0.00000000000001", "1e-20"} {
+		env, _, _ := x.env()
+		code, err := env.wait(context.Background(), []string{"fact.value:x=1", "--timeout", tm})
+		if code != 2 || err == nil || !strings.Contains(err.Error(), "--timeout") {
+			t.Errorf("%s: code %d, err %v", tm, code, err)
+		}
+	}
+	// A literal zero still means no limit (an event after the cursor ends it).
+	env, out, _ := x.env()
+	if _, err := env.events(context.Background(), []string{"--cursor"}); err != nil {
+		t.Fatal(err)
+	}
+	cursor := strings.TrimSpace(out.String())
+	x.set("x", 7)
+	for _, tm := range []string{"0", "0s", "0.0"} {
+		env, _, _ := x.env()
+		if code, err := env.wait(context.Background(), []string{"fact.value:x=7", "--since", cursor, "--timeout", tm}); code != 0 || err != nil {
+			t.Errorf("%s: code %d, err %v", tm, code, err)
+		}
+	}
+}
+
+// H2: the client calls give up when their context ends, even if whilst never
+// answers.
+func TestClientCallsHonorContext(t *testing.T) {
+	addr := privateBus(t)
+	conn, err := dbus.Connect(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	release := make(chan struct{})
+	defer close(release)
+	if err := conn.ExportMethodTable(map[string]any{
+		"Events": func(string, string, uint32) (string, *dbus.Error) { <-release; return "", nil },
+		"Levels": func() (string, *dbus.Error) { <-release; return "", nil },
+	}, ipc.Path, ipc.Iface); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.RequestName(ipc.Name, dbus.NameFlagDoNotQueue); err != nil {
+		t.Fatal(err)
+	}
+	cl, err := ipc.DialAt(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	for name, call := range map[string]func(context.Context) error{
+		"Events": func(ctx context.Context) error { _, err := cl.EventsContext(ctx, "", "", 0); return err },
+		"Levels": func(ctx context.Context) error { _, err := cl.LevelsContext(ctx); return err },
+	} {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		done := make(chan error, 1)
+		go func() { done <- call(ctx) }()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("%s: %v", name, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Errorf("%s did not return when its context ended", name)
+		}
+		cancel()
 	}
 }

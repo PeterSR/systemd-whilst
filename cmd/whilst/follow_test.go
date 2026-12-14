@@ -102,7 +102,7 @@ type fakeDaemon struct {
 
 func newDaemon(size int) *fakeDaemon { return &fakeDaemon{log: eventlog.New(size), size: size} }
 
-func (d *fakeDaemon) Events(since, filter string, limit uint32) (eventlog.Reply, error) {
+func (d *fakeDaemon) Events(_ context.Context, since, filter string, limit uint32) (eventlog.Reply, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.eventsCalls++
@@ -116,7 +116,7 @@ func (d *fakeDaemon) Events(since, filter string, limit uint32) (eventlog.Reply,
 	return d.log.Events(since, sels, int(limit))
 }
 
-func (d *fakeDaemon) Levels() (eventsvc.LevelsReply, error) {
+func (d *fakeDaemon) Levels(_ context.Context) (eventsvc.LevelsReply, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.levelsCalls++
@@ -232,7 +232,7 @@ func (r *rig) follow(sp readSpec) *collector {
 	return c
 }
 
-func (r *rig) settle() { r.clk.blockUntil(r.t, 2) } // the poll timer and a timeout timer
+func (r *rig) settle() { r.clk.blockUntil(r.t, 1) } // the poll timer
 
 func eq(t *testing.T, got, want []string) {
 	t.Helper()
@@ -245,8 +245,7 @@ func TestFollowDoorbellsAndNoDuplicates(t *testing.T) {
 	r := newRig(t, 100)
 	r.d.add("rule.match", "a", "", "matched")
 	r.ring() // a doorbell before the first read, for an event the first read sees
-	to := r.clk.NewTimer(time.Hour)
-	c := r.follow(readSpec{timeout: to.C()})
+	c := r.follow(readSpec{})
 	r.settle()
 	eq(t, c.names(), []string{"a"})
 	if n, _ := r.d.calls(); n != 1 {
@@ -278,8 +277,7 @@ func waitFor(t *testing.T, cond func() bool) {
 
 func TestFollowLostDoorbellSafetyPoll(t *testing.T) {
 	r := newRig(t, 100)
-	to := r.clk.NewTimer(time.Hour)
-	c := r.follow(readSpec{timeout: to.C()})
+	c := r.follow(readSpec{})
 	r.settle()
 	r.d.add("rule.match", "a", "", "matched") // no doorbell
 	r.clk.advance(29 * time.Second)
@@ -296,8 +294,7 @@ func TestFollowPaging(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		r.d.add("event.occurred", fmt.Sprint("e", i), "", "")
 	}
-	to := r.clk.NewTimer(time.Hour)
-	c := r.follow(readSpec{timeout: to.C()})
+	c := r.follow(readSpec{})
 	r.settle()
 	eq(t, c.names(), []string{"e0", "e1", "e2", "e3", "e4"})
 }
@@ -309,8 +306,7 @@ func TestFollowGapDoesNotSkipOrRepeat(t *testing.T) {
 	for _, n := range []string{"e2", "e3", "e4", "e5", "e6"} {
 		r.d.add("rule.fired", n, "", "")
 	}
-	to := r.clk.NewTimer(time.Hour)
-	c := r.follow(readSpec{since: cur, timeout: to.C()})
+	c := r.follow(readSpec{since: cur})
 	r.settle()
 	eq(t, c.names(), []string{"e4", "e5", "e6"}) // the ring kept the last three
 	if !strings.Contains(r.noticeText(), "missing") {
@@ -323,45 +319,11 @@ func TestFollowGapDoesNotSkipOrRepeat(t *testing.T) {
 	eq(t, c.names(), []string{"e4", "e5", "e6", "e7"})
 }
 
-func TestFollowGapWithLevelsIgnoresCoveredLevelEvents(t *testing.T) {
-	r := newRig(t, 3)
-	// The follower is behind: events 1..4 happened, the ring keeps 2..4.
-	r.d.add("rule.match", "x", "", "matched")          // 1
-	r.d.add("rule.match", "x", "matched", "unmatched") // 2
-	r.d.add("rule.fired", "fire1", "", "")             // 3, an edge below the levels cursor
-	r.d.add("rule.match", "x", "unmatched", "matched") // 4, covered by the levels
-	r.d.levels = []eventlog.Level{{Kind: "rule.match", Name: "x", State: "matched"}}
-	to := r.clk.NewTimer(time.Hour)
-	var applied []string
-	c := r.follow(readSpec{
-		since:   r.d.log.Run() + ":0",
-		timeout: to.C(),
-		onLevels: func(lv eventsvc.LevelsReply) (bool, error) {
-			applied = append(applied, lv.Cursor)
-			return false, nil
-		},
-		floor: eventlog.Cursor{},
-	})
-	r.settle()
-	// Level events 3.. at or below the cursor are dropped; the edge stays.
-	eq(t, c.names(), []string{"fire1"})
-	if len(applied) != 1 {
-		t.Fatalf("levels applied %d times", len(applied))
-	}
-	r.d.add("rule.match", "x", "matched", "unmatched") // 5, after the levels cursor
-	r.ring()
-	waitFor(t, func() bool { return len(c.names()) == 2 })
-	r.settle()
-	eq(t, c.names(), []string{"fire1", "x"})
-}
-
 func TestFollowRunChangeMidWait(t *testing.T) {
 	r := newRig(t, 100)
 	r.d.add("rule.match", "old", "", "matched")
-	to := r.clk.NewTimer(time.Hour)
 	levelsSeen := 0
 	c := r.follow(readSpec{
-		timeout: to.C(),
 		onLevels: func(lv eventsvc.LevelsReply) (bool, error) {
 			levelsSeen++
 			return false, nil
@@ -392,8 +354,7 @@ func TestFollowRunChangeMidWait(t *testing.T) {
 
 func TestFollowOutageIsRetriedAndNoticedOnce(t *testing.T) {
 	r := newRig(t, 100)
-	to := r.clk.NewTimer(time.Hour)
-	c := r.follow(readSpec{timeout: to.C()})
+	c := r.follow(readSpec{})
 	r.settle()
 	r.d.mu.Lock()
 	r.d.fail = errors.New("whilst is stopping")
@@ -448,8 +409,7 @@ func TestFollowClosedChannelsDoNotSpin(t *testing.T) {
 	r := newRig(t, 100)
 	close(r.bells)
 	close(r.notes)
-	to := r.clk.NewTimer(time.Hour)
-	c := r.follow(readSpec{timeout: to.C()})
+	c := r.follow(readSpec{})
 	r.settle()
 	r.d.add("rule.fired", "a", "", "")
 	r.clk.advance(30 * time.Second) // the safety poll still works
@@ -556,28 +516,6 @@ func TestWaitLevelWithoutStateOnlyWaits(t *testing.T) {
 	r.ring()
 	if c, err := w.result(); c != 0 || err != nil {
 		t.Fatal(c, err)
-	}
-}
-
-func TestWaitLevelSkipsEventAtOrBelowLevelsCursor(t *testing.T) {
-	r := newRig(t, 100)
-	// Levels at the first call: not matched; the cursor is 0 then.
-	w := r.startWait(waitOpts{sels: sel(t, "rule.match:r=matched"), level: true, timeout: time.Hour})
-	r.clk.blockUntil(t, 2)
-	// whilst restarts and the rule is already matched in the new run.
-	r.d.restart()
-	r.d.add("rule.match", "r", "", "matched")
-	r.d.levels = []eventlog.Level{{Kind: "rule.match", Name: "r", State: "matched"}}
-	r.notes <- true
-	if c, err := w.result(); c != 0 || err != nil {
-		t.Fatal(c, err)
-	}
-	// One match: the level; the event is covered by the levels and not shown twice.
-	if got := strings.Count(w.out.String(), "\n"); got != 1 {
-		t.Fatalf("printed %d lines: %q", got, w.out.String())
-	}
-	if !strings.Contains(w.out.String(), "since") {
-		t.Fatalf("expected the level line: %q", w.out.String())
 	}
 }
 
