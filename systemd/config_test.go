@@ -299,3 +299,51 @@ func TestAppWordedErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestBluetoothFact(t *testing.T) {
+	c, err := config.Parse("[fact.p]\nbluetooth = \"5c:17:cf:62:3a:4d\"\ntype = \"bool\"\n", systemd.Registry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := c.Facts["p"].Spec.(*source.Spec)
+	if s.Bluetooth.Address != "5C:17:CF:62:3A:4D" || s.Bluetooth.Timeout != 15*time.Second || s.Every != 30*time.Second {
+		t.Fatalf("spec %+v, every %v", s.Bluetooth, s.Every)
+	}
+	if !c.Facts["p"].Rereadable() {
+		t.Fatal("not rereadable")
+	}
+	want := `["bluetooth",null,null,null,null,"","",null,"5C:17:CF:62:3A:4D"]`
+	if got := c.Facts["p"].SourceKey(); got != want {
+		t.Fatalf("key %s, want %s", got, want)
+	}
+	c, err = config.Parse("[fact.p]\nbluetooth = \"5C:17:CF:62:3A:4D\"\ntimeout = \"2s\"\nevery = \"1m\"\n", systemd.Registry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := c.Facts["p"].Spec.(*source.Spec); s.Bluetooth.Timeout != 2*time.Second || s.Every != time.Minute {
+		t.Fatalf("timeout %v every %v", s.Bluetooth.Timeout, s.Every)
+	}
+	for src, msg := range map[string]string{
+		`bluetooth = "phone"`:                                  "not a Bluetooth address",
+		`bluetooth = "5C:17:CF:62:3A"`:                         "not a Bluetooth address",
+		`bluetooth = "5C:17:CF:62:3A:4DD"`:                     "not a Bluetooth address",
+		`bluetooth = 1`:                                        "must be a device address",
+		"bluetooth = \"5C:17:CF:62:3A:4D\"\ntimeout = \"0s\"":  "timeout must be a positive duration",
+		"bluetooth = \"5C:17:CF:62:3A:4D\"\noutput = \"json\"": "output",
+	} {
+		_, err := config.Parse("[fact.p]\n"+src+"\n", systemd.Registry())
+		if err == nil || !strings.Contains(err.Error(), msg) {
+			t.Errorf("%s: error %v, want %q", src, err, msg)
+		}
+	}
+}
+
+func TestBluezPreset(t *testing.T) {
+	c, err := config.Parse("include = [\"preset:bluez\"]\n", systemd.Registry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Facts["bluetooth_on"] == nil {
+		t.Fatal("no bluetooth_on fact")
+	}
+}

@@ -115,7 +115,7 @@ func newHarness(t *testing.T, src, statePath, bootID string, active ...string) *
 	for _, u := range active {
 		h.systemd.active[u] = true
 	}
-	outs := []plugin.Output{output.NewInhibit(h.locker), output.NewUnits(h.systemd, h.system)}
+	outs := []plugin.Output{output.NewInhibit(h.locker, nil), output.NewUnits(h.systemd, h.system)}
 	comp, err := engine.Compile(cfg, outs)
 	if err != nil {
 		t.Fatal(err)

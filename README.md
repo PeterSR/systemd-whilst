@@ -78,6 +78,7 @@ Every fact is declared in config with exactly one source.
 | `unit = "name.service"` or `{ name, bus }` | the unit's ActiveState, like `"active"` | it changes, triggers |
 | `command = "shell command"` | trimmed stdout (`output = "stdout"`), exit status as a bool (`"status"`), or parsed JSON (`"json"`) | triggers |
 | `file = "/path"` | trimmed contents | the file changes (not under `/sys`, `/proc`, `/dev`), polled every 5s by default |
+| `bluetooth = "5C:17:CF:62:3A:4D"` | whether the device is in Bluetooth range, as a bool | triggers, polled every 30s by default |
 | `expr = "CEL"` | the expression over other facts | any input changes |
 | `state = ["a", "b"]` or `state = true` (then `initial` is required) | set only by `set` actions | a rule sets it |
 | `state_machine = ["a", "b"]` with `transitions = [...]` | the current state | a transition is taken (see [State machines](#state-machines)) |
@@ -88,6 +89,19 @@ Triggers for sources that can be re-read:
 
 - `on_dbus = ["match rule", ...]` and `on_dbus_session = [...]`: re-read when a matching signal arrives.
 - `every = "30s"`: re-read on an interval.
+
+A `bluetooth` fact opens a connection to the device's SDP channel and is true if the device answers within `timeout` (default `"15s"`). A phone with its screen off misses a single try now and then (each gives up after about 5s), so a read tries again while time is left. It needs no pairing and no root, and a phone with Bluetooth on answers even when it is not discoverable. "In range" is Bluetooth's range, roughly 5 to 15 m indoors, not a set distance: the signal strength that would give one can only be read as root. If the device is off or away, the fact is false; it shows an error only when the machine cannot try at all (no Bluetooth support). Each read brings up a short-lived link to the device, so keep `every` at tens of seconds.
+
+```toml
+[fact.phone_near]
+bluetooth = "5C:17:CF:62:3A:4D"   # bluetoothctl devices lists addresses
+
+[[rule]]
+name    = "phone-near"
+while   = "phone_near"
+linger  = "2m"               # ride out a missed answer
+inhibit = ["gnome-idle"]
+```
 
 Other fact keys:
 
@@ -109,6 +123,7 @@ Common facts ship inside the binary as ordinary config: `include = ["preset:upow
 | `upower` | `ac` (on mains), `battery` (percent) |
 | `logind` | `lid` (closed), `docked` |
 | `networkmanager` | `connection` (primary connection name), `ssid`, `online`, `metered` |
+| `bluez` | `bluetooth_on` (the first adapter is powered) |
 
 Other files can be included by path, relative to the including file.
 
@@ -185,7 +200,7 @@ Events that arrive before whilst next evaluates (usually only those a few millis
 
 | Output | Effect while the rule matches |
 |---|---|
-| `inhibit = ["sleep", ...]` | Holds a blocking logind inhibitor lock. Types: `sleep`, `idle`, `shutdown`, `handle-lid-switch`, `handle-power-key`, `handle-suspend-key`, `handle-hibernate-key`, `handle-reboot-key`. |
+| `inhibit = ["sleep", ...]` | Holds a blocking logind inhibitor lock. Types: `sleep`, `idle`, `shutdown`, `handle-lid-switch`, `handle-power-key`, `handle-suspend-key`, `handle-hibernate-key`, `handle-reboot-key`. `gnome-idle` instead holds a gnome-session idle inhibitor (see below). |
 | `units = ["name.service", { name = "x.service", bus = "system" }, ...]` | Keeps units running. A plain name is a user unit; a table `{ name, bus }` with `bus = "system"` is a system unit (`bus = "user"` or `"session"` is a user unit). |
 
 When several rules want the same output, their wishes are merged: one lock covers the union of all wanted types, and a unit runs while any rule wants it. When the merged set of lock types changes, the new lock is taken before the old one is released.
@@ -212,6 +227,8 @@ units = [{ name = "example.service", bus = "system" }]
 ```
 
 Status and `whilst why` show a system unit as `system:example.service` (`whilst why system:example.service`). Without a polkit rule, the unit shows the error `not allowed: needs a polkit rule for this unit`, and whilst tries again later like any output it could not apply. A unit name on the system bus and the same name on the user bus are different units, each owned on its own.
+
+Note on GNOME: GNOME blanks, locks and idle-suspends from its own idle handling, which reads gnome-session's inhibitor list and ignores logind's `idle` lock. To keep the screen on in GNOME, use `gnome-idle`: whilst asks gnome-session for an idle inhibitor (`org.gnome.SessionManager.Inhibit`) and lifts it when no rule wants it. gnome-session drops it if gnome-session itself restarts; whilst notices and takes it again. Outside a GNOME session it shows an error and is retried.
 
 Note on lids: with logind's default `LidSwitchIgnoreInhibited=yes`, a `sleep` lock does not stop the lid from suspending. Only `handle-lid-switch` does.
 

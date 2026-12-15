@@ -1,8 +1,8 @@
 // Package systemd is whilst's Linux application around the whilst engine. It
-// registers the fact kinds (dbus, dbus_signal, unit, command, file), the
-// action kinds (notify, command, dbus_call) and the presets with the engine's
-// config, and builds the sources, outputs, action runner and lifetimes the
-// engine runs with.
+// registers the fact kinds (dbus, dbus_signal, unit, command, file,
+// bluetooth), the action kinds (notify, command, dbus_call) and the presets
+// with the engine's config, and builds the sources, outputs, action runner
+// and lifetimes the engine runs with.
 package systemd
 
 import (
@@ -38,7 +38,7 @@ func Registry() *config.Registry {
 // Outputs returns the outputs, applied through hub.
 func Outputs(hub *bus.Hub) []plugin.Output {
 	return []plugin.Output{
-		output.NewInhibit(output.LogindLocker{Hub: hub}),
+		output.NewInhibit(output.LogindLocker{Hub: hub}, output.GnomeSession{Hub: hub}),
 		output.NewUnits(output.Manager{Hub: hub, Bus: bus.Session}, output.Manager{Hub: hub, Bus: bus.System}),
 	}
 }
@@ -46,7 +46,7 @@ func Outputs(hub *bus.Hub) []plugin.Output {
 // OfflineOutputs are output instances used only to parse and validate rule
 // values, never to apply them.
 func OfflineOutputs() []plugin.Output {
-	return []plugin.Output{output.NewInhibit(nil), output.NewUnits(nil, nil)}
+	return []plugin.Output{output.NewInhibit(nil, nil), output.NewUnits(nil, nil)}
 }
 
 // NewSource returns the engine's source factory for facts read through hub:

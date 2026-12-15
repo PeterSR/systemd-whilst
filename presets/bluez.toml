@@ -1,0 +1,10 @@
+# Bluetooth adapter facts from BlueZ.
+#   include = ["preset:bluez"]
+#
+# For whether a particular device (a phone) is in range, use a fact of its
+# own: [fact.phone_near] bluetooth = "5C:17:CF:62:3A:4D"
+
+# true while the first Bluetooth adapter (hci0) is powered on.
+[fact.bluetooth_on]
+type = "bool"
+dbus = { service = "org.bluez", path = "/org/bluez/hci0", interface = "org.bluez.Adapter1", property = "Powered" }
