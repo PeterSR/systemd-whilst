@@ -1,12 +1,12 @@
-// Package source reads fact values from D-Bus, systemd, commands and files,
-// and re-reads them when their triggers fire.
+// Package source reads fact values from D-Bus, systemd, commands, files and
+// Bluetooth, and re-reads them when their triggers fire.
 //
 // It is whilst's, and any other application that embeds the whilst engine
-// can use it too: Register adds the dbus, dbus_signal, unit, command and
-// file fact kinds to a config registry, beside the application's own, and
-// Factory builds their sources. The sources share one bus.Hub, which the
-// application creates, closes, and (to evaluate what one signal changes in
-// a single pass) ties to the engine with Hub.SetBatch:
+// can use it too: Register adds the dbus, dbus_signal, unit, command, file
+// and bluetooth fact kinds to a config registry, beside the application's
+// own, and Factory builds their sources. The sources share one bus.Hub,
+// which the application creates, closes, and (to evaluate what one signal
+// changes in a single pass) ties to the engine with Hub.SetBatch:
 //
 //	hub := bus.NewHub()
 //	defer hub.Close()
@@ -62,6 +62,8 @@ func New(f *config.Fact, hub *bus.Hub) (Source, error) {
 		inner = &command{cfg: *spec.Command}
 	case SrcFile:
 		inner = &file{path: spec.File}
+	case SrcBluetooth:
+		inner = &bluetooth{cfg: *spec.Bluetooth}
 	case SrcDBusSignal:
 		return &dbusSignal{hub: hub, fact: f.Name, cfg: *spec.DBusSignal}, nil
 	default:

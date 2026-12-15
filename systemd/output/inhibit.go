@@ -2,6 +2,7 @@ package output
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -13,11 +14,13 @@ import (
 	"github.com/PeterSR/whilst/plugin"
 )
 
-// InhibitWhats are the lock types logind accepts.
+// InhibitWhats are the inhibit types: the lock types logind accepts, then
+// the ones that go to gnome-session (GnomeWhats).
 var InhibitWhats = []string{
 	"shutdown", "sleep", "idle",
 	"handle-power-key", "handle-suspend-key", "handle-hibernate-key",
 	"handle-lid-switch", "handle-reboot-key",
+	"gnome-idle",
 }
 
 // Locker takes a logind inhibitor lock. It is an interface so tests can fake
@@ -45,20 +48,28 @@ func (l LogindLocker) Inhibit(what, who, why, mode string) (*os.File, error) {
 }
 
 // Inhibit holds one blocking logind lock covering the union of every matching
-// rule's `inhibit` list. When the union changes, the new lock is taken before
-// the old one is closed, so there is never a gap.
+// rule's `inhibit` list, and one gnome-session inhibitor for the gnome-*
+// types in it. When either set changes, the new lock is taken before the old
+// one is released, so there is never a gap.
 type Inhibit struct {
 	locker Locker
+	gnome  GnomeInhibitor
 
 	file   *os.File
 	whats  []string
 	why    string
 	wanted map[string][]string
 	err    error
+
+	glock  GnomeLock
+	gwhats []string
+	gwhy   string
+	gerr   error
 }
 
-// NewInhibit returns the inhibit output.
-func NewInhibit(l Locker) *Inhibit { return &Inhibit{locker: l} }
+// NewInhibit returns the inhibit output. gnome may be nil where nothing
+// applies the output (validation only).
+func NewInhibit(l Locker, gnome GnomeInhibitor) *Inhibit { return &Inhibit{locker: l, gnome: gnome} }
 
 func (*Inhibit) Name() string { return "inhibit" }
 
@@ -87,12 +98,19 @@ func (*Inhibit) Parse(raw any) (any, error) {
 func (i *Inhibit) Reconcile(wants []plugin.Want) error {
 	u := union(wants)
 	i.wanted = u
-	whats := sortedKeys(u)
-	if len(whats) == 0 {
-		i.release()
-		i.err = nil
-		return nil
+	var whats, gwhats []string
+	for _, w := range sortedKeys(u) {
+		if _, ok := GnomeWhats[w]; ok {
+			gwhats = append(gwhats, w)
+		} else {
+			whats = append(whats, w)
+		}
 	}
+	return errors.Join(i.reconcileLogind(whats, u), i.reconcileGnome(gwhats, u))
+}
+
+// reason names the rules that want any of whats, for the lock's reason.
+func reason(whats []string, u map[string][]string) string {
 	var rules []string
 	seen := map[string]bool{}
 	for _, w := range whats {
@@ -103,7 +121,16 @@ func (i *Inhibit) Reconcile(wants []plugin.Want) error {
 			}
 		}
 	}
-	why := "whilst: " + strings.Join(rules, ", ")
+	return "whilst: " + strings.Join(rules, ", ")
+}
+
+func (i *Inhibit) reconcileLogind(whats []string, u map[string][]string) error {
+	if len(whats) == 0 {
+		i.release()
+		i.err = nil
+		return nil
+	}
+	why := reason(whats, u)
 	// Re-take the lock when the rules behind it change too, so that
 	// `systemd-inhibit --list` names the right ones.
 	if i.file != nil && equalStrings(whats, i.whats) && why == i.why {
@@ -124,6 +151,40 @@ func (i *Inhibit) Reconcile(wants []plugin.Want) error {
 	return nil
 }
 
+func (i *Inhibit) reconcileGnome(whats []string, u map[string][]string) error {
+	if len(whats) == 0 {
+		i.releaseGnome()
+		i.gerr = nil
+		return nil
+	}
+	why := reason(whats, u)
+	// gnome-session drops the inhibitor when it restarts, so one that is no
+	// longer alive is taken again.
+	if i.glock != nil && i.glock.Alive() && equalStrings(whats, i.gwhats) && why == i.gwhy {
+		i.gerr = nil
+		return nil
+	}
+	if i.gnome == nil {
+		i.gerr = fmt.Errorf("take %s inhibitor: no gnome-session", strings.Join(whats, ":"))
+		return i.gerr
+	}
+	var flags uint32
+	for _, w := range whats {
+		flags |= GnomeWhats[w]
+	}
+	l, err := i.gnome.Inhibit(flags, why)
+	if err != nil {
+		i.gerr = fmt.Errorf("take %s inhibitor: %w", strings.Join(whats, ":"), err)
+		return i.gerr
+	}
+	old := i.glock
+	i.glock, i.gwhats, i.gwhy, i.gerr = l, whats, why, nil
+	if old != nil {
+		old.Release()
+	}
+	return nil
+}
+
 func (i *Inhibit) release() {
 	if i.file != nil {
 		i.file.Close()
@@ -131,9 +192,16 @@ func (i *Inhibit) release() {
 	i.file, i.whats, i.why = nil, nil, ""
 }
 
+func (i *Inhibit) releaseGnome() {
+	if i.glock != nil {
+		i.glock.Release()
+	}
+	i.glock, i.gwhats, i.gwhy = nil, nil, ""
+}
+
 func (i *Inhibit) Status() []plugin.Item {
 	keys := map[string]bool{}
-	for _, w := range i.whats {
+	for _, w := range append(append([]string{}, i.whats...), i.gwhats...) {
 		keys[w] = true
 	}
 	for w := range i.wanted {
@@ -144,20 +212,30 @@ func (i *Inhibit) Status() []plugin.Item {
 		if !keys[w] {
 			continue
 		}
-		it := plugin.Item{Key: w, Held: i.file != nil && contains(i.whats, w), WantedBy: i.wanted[w]}
-		if i.err != nil {
-			it.Err = i.err.Error()
+		it := plugin.Item{Key: w, WantedBy: i.wanted[w]}
+		err := i.err
+		if _, ok := GnomeWhats[w]; ok {
+			it.Held = i.glock != nil && i.glock.Alive() && contains(i.gwhats, w)
+			err = i.gerr
+		} else {
+			it.Held = i.file != nil && contains(i.whats, w)
+		}
+		if err != nil {
+			it.Err = err.Error()
 		}
 		items = append(items, it)
 	}
 	return items
 }
 
-// The lock dies with the process, so there is nothing to persist.
+// The locks die with the process, so there is nothing to persist.
 func (*Inhibit) Save() json.RawMessage      { return nil }
 func (*Inhibit) Load(json.RawMessage) error { return nil }
 
-func (i *Inhibit) Close() { i.release() }
+func (i *Inhibit) Close() {
+	i.release()
+	i.releaseGnome()
+}
 
 func contains(list []string, s string) bool {
 	for _, x := range list {

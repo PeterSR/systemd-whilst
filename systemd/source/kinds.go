@@ -17,10 +17,11 @@ const (
 	SrcUnit       = "unit"
 	SrcCommand    = "command"
 	SrcFile       = "file"
+	SrcBluetooth  = "bluetooth"
 )
 
-// Spec is the parsed source of a dbus, dbus_signal, unit, command or file
-// fact. Exactly one of the source fields is set, matching Kind.
+// Spec is the parsed source of a dbus, dbus_signal, unit, command, file or
+// bluetooth fact. Exactly one of the source fields is set, matching Kind.
 type Spec struct {
 	Kind string
 
@@ -34,6 +35,7 @@ type Spec struct {
 	Unit       *Unit
 	Command    *Command
 	File       string
+	Bluetooth  *Bluetooth
 }
 
 // DBusProp reads a D-Bus property.
@@ -66,7 +68,8 @@ type Command struct {
 // SourceKey keeps the layout whilst has always stored in its state file: the
 // kind, then one slot each for dbus, dbus_signal, unit, command, file, expr
 // and state. Triggers and a command's timeout do not change the value, so
-// they are left out.
+// they are left out. A bluetooth fact appends its address, so the layout of
+// the others stays as it was.
 func (s *Spec) SourceKey() string {
 	var cmd *Command
 	if s.Command != nil {
@@ -74,7 +77,11 @@ func (s *Spec) SourceKey() string {
 		c.Timeout = 0
 		cmd = &c
 	}
-	b, _ := json.Marshal([]any{s.Kind, s.DBus, s.DBusSignal, s.Unit, cmd, s.File, "", nil})
+	key := []any{s.Kind, s.DBus, s.DBusSignal, s.Unit, cmd, s.File, "", nil}
+	if s.Bluetooth != nil {
+		key = append(key, s.Bluetooth.Address)
+	}
+	b, _ := json.Marshal(key)
 	return string(b)
 }
 
@@ -89,6 +96,7 @@ func Register(reg *config.Registry) {
 	reg.AddFactKind(config.FactKind{Name: SrcUnit, Keys: triggerKeys, Rereadable: true, Parse: parseUnit})
 	reg.AddFactKind(config.FactKind{Name: SrcCommand, Keys: append([]string{"output", "timeout"}, triggerKeys...), Rereadable: true, Parse: parseCommand})
 	reg.AddFactKind(config.FactKind{Name: SrcFile, Keys: triggerKeys, Rereadable: true, Parse: parseFile})
+	reg.AddFactKind(config.FactKind{Name: SrcBluetooth, Keys: append([]string{"timeout"}, triggerKeys...), Rereadable: true, Parse: parseBluetooth})
 }
 
 // parseTriggers reads on_dbus, on_dbus_session and every.
@@ -258,5 +266,31 @@ func parseFile(src any, t map[string]any) (config.FactSpec, error) {
 	if s.Every == 0 {
 		s.Every = 5 * time.Second
 	}
+	return s, nil
+}
+
+func parseBluetooth(src any, t map[string]any) (config.FactSpec, error) {
+	s, err := parseTriggers(SrcBluetooth, t)
+	if err != nil {
+		return nil, err
+	}
+	a, ok := src.(string)
+	if !ok {
+		return nil, fmt.Errorf("bluetooth must be a device address like 5C:17:CF:62:3A:4D")
+	}
+	a = strings.ToUpper(strings.TrimSpace(a))
+	if _, err := parseBDAddr(a); err != nil {
+		return nil, fmt.Errorf("bluetooth: %w", err)
+	}
+	b := &Bluetooth{Address: a, Timeout: 15 * time.Second}
+	if v, ok := t["timeout"]; ok {
+		if b.Timeout, err = config.Duration(v); err != nil || b.Timeout <= 0 {
+			return nil, fmt.Errorf("timeout must be a positive duration")
+		}
+	}
+	if s.Every == 0 {
+		s.Every = 30 * time.Second
+	}
+	s.Bluetooth = b
 	return s, nil
 }
